@@ -1,9 +1,16 @@
 name: Build Windows exe
 
-# Run by hand (Actions tab -> Build Windows exe -> Run workflow), or by pushing a tag like v0.7.
-# Tagged runs also attach VODShrink.exe to a GitHub Release.
+# Builds the small VODShrink-no-ffmpeg.exe (ffmpeg is NOT inside it) on a Windows machine.
+# - Push a tag like v0.8: builds, creates the release, attaches the exe and the Python script.
+# - Or run by hand (Actions tab -> Run workflow). Type an existing release tag (for example v0.7)
+#   to attach the files to that release; leave it empty to just get the exe as a download on the run.
 on:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Existing release tag to attach files to (optional)"
+        required: false
+        default: ""
   push:
     tags: ["v*"]
 
@@ -23,14 +30,17 @@ jobs:
         run: |
           python -m pip install pyinstaller
           python -m PyInstaller --noconsole --onefile --clean --noconfirm --name VODShrink --hidden-import winreg --hidden-import ctypes.wintypes vodshrink_gui.py
+          move /y dist\VODShrink.exe dist\VODShrink-no-ffmpeg.exe
       - uses: actions/upload-artifact@v4
         with:
-          name: VODShrink-exe
-          path: dist/VODShrink.exe
+          name: VODShrink-no-ffmpeg
+          path: dist/VODShrink-no-ffmpeg.exe
       - name: Attach to release
-        if: startsWith(github.ref, 'refs/tags/')
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.inputs.release_tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || '' }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/VODShrink.exe --title "VOD Shrink $GITHUB_REF_NAME" --notes "Windows program. Download ffmpeg.exe and ffprobe.exe separately and put them in the same folder as VODShrink.exe. See the README. Written with an AI assistant and only partly tested; keep your originals until you have checked the results." || gh release upload "$GITHUB_REF_NAME" dist/VODShrink.exe --clobber
+          if [ -z "$TAG" ]; then echo "No release tag given; exe is available as a run artifact."; exit 0; fi
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "VOD Shrink $TAG" --notes "See the README. Written with an AI assistant and only partly tested; keep your originals until you have checked the results."
+          gh release upload "$TAG" dist/VODShrink-no-ffmpeg.exe vodshrink_gui.py --clobber
