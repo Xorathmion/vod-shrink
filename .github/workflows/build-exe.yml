@@ -1,0 +1,36 @@
+name: Build Windows exe
+
+# Run by hand (Actions tab -> Build Windows exe -> Run workflow), or by pushing a tag like v0.7.
+# Tagged runs also attach VODShrink.exe to a GitHub Release.
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build
+        shell: cmd
+        run: |
+          python -m pip install pyinstaller
+          python -m PyInstaller --noconsole --onefile --clean --noconfirm --name VODShrink --hidden-import winreg --hidden-import ctypes.wintypes vodshrink_gui.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VODShrink-exe
+          path: dist/VODShrink.exe
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/VODShrink.exe --title "VOD Shrink $GITHUB_REF_NAME" --notes "Windows program. Download ffmpeg.exe and ffprobe.exe separately and put them in the same folder as VODShrink.exe. See the README. Written with an AI assistant and only partly tested; keep your originals until you have checked the results." || gh release upload "$GITHUB_REF_NAME" dist/VODShrink.exe --clobber

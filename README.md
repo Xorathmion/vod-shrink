@@ -27,6 +27,12 @@ hundreds of files, showing progress, checking each result, and never touching yo
 
 ---
 
+## Download
+A ready-to-run `VODShrink.exe` is on the repository's **Releases** page (you still need `ffmpeg.exe` and `ffprobe.exe` next to it, see below). You can also build it yourself with `build_exe.bat`.
+
+## Licence
+MIT, see `LICENSE`. ffmpeg and its encoders keep their own licences and are not included.
+
 ## Requirements
 
 - **Windows 10 or 11** (the program is aimed at Windows; the core encoding code also works elsewhere, but dark
