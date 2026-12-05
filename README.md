@@ -13,6 +13,32 @@ hundreds of files, showing progress, checking each result, and never touching yo
 
 ---
 
+## Contents
+[Features](#features-at-a-glance) · [Download](#download-which-file-do-i-want) · [Quick start](#quick-start-how-to-use-it) · [Shrink Queue](#the-shrink-queue-tab) · [Lossless Cut](#the-lossless-cut--split-tab) · [Subtitles](#the-subtitles-tab) · [Tips for long VODs](#tips-for-very-long-vods-12-24-hours) · [Limits](#known-limitations) · [Troubleshooting](#troubleshooting) · [Command line](#command-line-version) · [Changelog](#changelog-summary) · [Real-world results](#real-world-results)
+
+---
+
+## Features at a glance
+
+**Main feature: Shrink Queue**
+- Re-encode huge VODs (tested up to 16 hours) into much smaller MP4 files, one file, a whole folder, or a queue.
+- Nine encoders: x265, SVT-AV1, x264, NVENC (HEVC/AV1), AMD AMF (HEVC/AV1) and Intel QSV (HEVC/AV1). The app test-encodes each at startup and only shows the ones that work on your PC.
+- Built to avoid desync and glitches: frame timestamps passed through, audio copied untouched, first video and audio stream only.
+- Keeps chapter markers (such as Twitch game-change markers).
+- Safe-file pipeline: writes `.part`, verifies (length check, optional full-decode "Deep verify"), then renames. Finished encodes are never deleted automatically; doubtful ones are kept as `_CHECK-ME` with a log.
+- Optional **Delete original**, only after verification passes, with known-harmless ffmpeg notes not blocking it, so long unattended queues free space.
+- Skip-existing so queues can be stopped and resumed; shut down the PC when finished; per-file and overall progress with ETA and speed.
+
+**Extra features**
+- **Lossless Cut / Split:** cut or split with no re-encoding, with a frame-by-frame preview player, keyframe jump and snap, keyboard control.
+- **Subtitles:** merge subtitle tracks with no re-encoding (MP4 or MKV), or burn them in as hard subs with style controls and a preview frame. Accepts many formats (SRT, ASS/SSA, WebVTT, MicroDVD, SAMI, SubViewer and more).
+- **Dark and light mode**, remembered between runs.
+- **Drag and drop** of files and folders (Windows).
+- Safe closing: Stop and close both ask first and stop ffmpeg properly.
+- A command-line version (`vodshrink.py`) for scripting.
+
+---
+
 ## What is in the folder
 
 | File | What it is |
@@ -22,13 +48,27 @@ hundreds of files, showing progress, checking each result, and never touching yo
 | `build_exe.bat` | Builds a real `VODShrink.exe` from the program (see "Getting started"). |
 | `vodshrink.py` | The older **command-line** version, for scripting or if you prefer a terminal. |
 | `README.md` | This file. |
+| `LICENSE` | MIT licence. |
+| `.github/workflows/build-exe.yml` | Builds the small Windows exe and the release zip on GitHub (used for releases). |
+| `docs/RELEASE_NOTES.md` | The text used for release pages. |
 | `docs/CHANGELOG.md` | What changed, version by version. |
 | `docs/HOW_IT_WAS_MADE.md` | How the software was designed, built and tested. |
 
 ---
 
-## Download
-A ready-to-run `VODShrink.exe` is on the repository's **Releases** page (you still need `ffmpeg.exe` and `ffprobe.exe` next to it, see below). You can also build it yourself with `build_exe.bat`.
+## Download: which file do I want?
+Go to the repository's **Releases** page. Each release has:
+
+| File | What it is |
+|---|---|
+| `VODShrink-vX.Y-windows-x64.zip` | **Easiest.** Everything in one download: both exes, the Python script, `build_exe.bat`, this README and the licence. |
+| `VODShrink-with-ffmpeg.exe` | One large file with ffmpeg inside. Nothing else to download. Starts slower. |
+| `VODShrink-no-ffmpeg.exe` | Small and quick to start. Put `ffmpeg.exe` and `ffprobe.exe` in the same folder (see Requirements). |
+| `vodshrink_gui.py` | The Python script, for running from source (needs Python 3.8+ and ffmpeg). |
+| `build_exe.bat` | Builds your own `VODShrink.exe` (see Option B below). |
+
+Windows may show a "SmartScreen" or antivirus warning for a new, unsigned program. You can build the exe yourself
+from the source if you prefer.
 
 ## Licence
 MIT, see `LICENSE`. ffmpeg and its encoders keep their own licences and are not included.
@@ -37,12 +77,24 @@ MIT, see `LICENSE`. ffmpeg and its encoders keep their own licences and are not 
 
 - **Windows 10 or 11** (the program is aimed at Windows; the core encoding code also works elsewhere, but dark
   title bar, drag and drop, and the shutdown option are Windows-only).
-- **Python 3.8 or newer** from python.org (only needed to run or build it; tick *Add python.exe to PATH*).
+- **Python 3.8 or newer** from python.org, **only if you run the script or build it yourself** (not needed for the exes; tick *Add python.exe to PATH*).
   Nothing else to install: the program uses only Python's built-in libraries.
-- **ffmpeg.exe and ffprobe.exe.** Download the Windows build from gyan.dev (the "release essentials" build works),
+- **ffmpeg.exe and ffprobe.exe** (not needed with `VODShrink-with-ffmpeg.exe`). Download the Windows build from gyan.dev (the "release essentials" build works),
   open its `bin` folder, and copy those two files next to the program. Or install with
   `winget install "FFmpeg (Essentials Build)"`. Get ffmpeg only from official sources.
   If your build lacks an encoder you want, try the "full" build.
+
+---
+
+## Quick start: how to use it
+1. Get the program (see Download) and, if needed, `ffmpeg.exe` and `ffprobe.exe` next to it. Start it.
+2. Read the log at the bottom: it lists the encoders that work on your PC.
+3. **Shrink:** on the *Shrink Queue* tab, drag in a VOD (or use **+ Add VOD files** / **+ Add folder**). Leave the defaults
+   (x265, Balanced, copy audio, keep chapters, verify on) for a safe first run. Choose where to save, then press
+   **START QUEUE**. Try one short file first.
+4. **Check the result** in VLC or MediaInfo (picture, sound sync, chapters) before you ever tick *Delete original*.
+5. **Cut:** on *Lossless Cut / Split*, load a file, set START and END with the preview, press **Start cut**.
+6. **Subtitles:** on *Subtitles*, pick the video, add subtitle files, choose *merge* or *burn into the picture*, press **Start**.
 
 ---
 
@@ -293,6 +345,33 @@ python vodshrink.py cut vod.mp4 --split 3600
 ```
 Chapter markers are kept by default; add `--drop-chapters` to leave them out. It has the same safety rules (finished encodes are never deleted automatically). It only offers x265,
 NVENC HEVC and x264 and does not include the newer encoders or the preview.
+
+---
+
+## Real-world results
+These come from the author's own runs on one AMD Strix Halo PC with x265, Balanced (CRF 23), 8-bit, audio copied, chapters kept, Deep verify on. They show what to expect; your footage will differ.
+
+| VOD length | Before | After | Saved |
+|---|---|---|---|
+| 5 h 07 min | 18.57 GB | 9.00 GB | 52% |
+| 6 h 27 min | 23.65 GB | 4.54 GB | 81% |
+| 14 h 53 min | 54.96 GB | 21.54 GB | 61% |
+| 50 min (mostly a still image) | 2.98 GB | 0.28 GB | 90% |
+
+Side-by-side screenshots in high motion and busy menus looked identical, audio streams matched, and chapters were kept. Encoding ran at about 0.6x real time on the CPU for long VODs, and Deep verify added roughly 30% more time. Savings depend heavily on the content: still or chatty streams shrink most.
+
+---
+
+## Changelog summary
+Full details are in `docs/CHANGELOG.md`.
+
+- **v0.7:** Subtitles tab (merge with no re-encoding, or burn in; many formats). Delete original no longer blocked by known-harmless warnings.
+- **v0.6:** Keep chapters toggle (on by default).
+- **v0.5:** Data-loss fix: a harmless warning could discard a finished encode; now only real damage flags a file and finished encodes are never auto-deleted. AMD AMF and Intel QSV encoders, Speed and 10-bit options, dark mode, drag and drop, rewritten `build_exe.bat`.
+- **v0.4:** Frame-by-frame preview player for the cut tab, SVT-AV1 and NVENC AV1, startup encoder check.
+- **v0.3:** Deep verify progress, quit and stop confirmations, hidden console window.
+- **v0.2:** First graphical version with queue, progress bars, toggles and the Cut tab.
+- **v0.1:** Command-line tool (shrink and cut).
 
 ---
 
