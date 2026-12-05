@@ -1,7 +1,8 @@
 **VOD Shrink**: shrink Twitch VODs and other long videos to much smaller MP4 files, cut them without re-encoding, and add subtitles. Windows.
 
 ## Which file do I download?
-- **VODShrink-with-ffmpeg.exe**: everything in one large file. Nothing else to download. Starts slower.
+- **VODShrink-vX.Y-windows-x64.zip**: easiest. Everything in one download: both exes, the Python script, `build_exe.bat`, the README and the licence.
+- **VODShrink-with-ffmpeg.exe**: everything in one large file, ffmpeg included. Nothing else to download. Starts slower.
 - **VODShrink-no-ffmpeg.exe**: small and quick to start. Put `ffmpeg.exe` and `ffprobe.exe` (from ffmpeg.org) in the same folder.
 - **vodshrink_gui.py**: the Python script. Needs Python 3.8+ and ffmpeg. Run it with `python vodshrink_gui.py`, or double-click `VODShrink.pyw` from the Source code zip.
 - **build_exe.bat**: builds your own `VODShrink.exe` from the script (needs Python and internet for PyInstaller).
@@ -13,4 +14,4 @@
 - Dark mode and drag and drop.
 
 ## Please note
-Written with an AI assistant and only partly tested. Try a few files first and keep your originals until you have checked the results. Details are in the README.
+Written with an AI assistant and only partly tested. Try a few files first and keep your originals until you have checked the results. Windows may warn about a new, unsigned program. See the README for full instructions.
