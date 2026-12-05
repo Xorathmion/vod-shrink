@@ -1,7 +1,7 @@
 name: Build Windows exe
 
 # Builds the small VODShrink-no-ffmpeg.exe (ffmpeg is NOT inside it) on a Windows machine.
-# - Push a tag like v0.8: builds, creates the release, attaches the exe and the Python script.
+# - Push a tag like v0.8: builds, creates the release, attaches the exe, the Python script and build_exe.bat (notes come from docs/RELEASE_NOTES.md).
 # - Or run by hand (Actions tab -> Run workflow). Type an existing release tag (for example v0.7)
 #   to attach the files to that release; leave it empty to just get the exe as a download on the run.
 on:
@@ -42,5 +42,5 @@ jobs:
           TAG: ${{ github.event.inputs.release_tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || '' }}
         run: |
           if [ -z "$TAG" ]; then echo "No release tag given; exe is available as a run artifact."; exit 0; fi
-          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "VOD Shrink $TAG" --notes "See the README. Written with an AI assistant and only partly tested; keep your originals until you have checked the results."
-          gh release upload "$TAG" dist/VODShrink-no-ffmpeg.exe vodshrink_gui.py --clobber
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "VOD Shrink $TAG" --notes-file docs/RELEASE_NOTES.md
+          gh release upload "$TAG" dist/VODShrink-no-ffmpeg.exe vodshrink_gui.py build_exe.bat --clobber
