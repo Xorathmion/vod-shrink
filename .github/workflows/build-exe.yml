@@ -35,6 +35,25 @@ jobs:
         with:
           name: VODShrink-no-ffmpeg
           path: dist/VODShrink-no-ffmpeg.exe
+      - name: Fetch the with-ffmpeg exe from the release (if it was uploaded)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.inputs.release_tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || '' }}
+        run: |
+          mkdir -p pkg
+          if [ -n "$TAG" ]; then gh release download "$TAG" --pattern "VODShrink-with-ffmpeg.exe" --dir pkg || echo "No with-ffmpeg exe on the release; zip will not include it."; fi
+      - name: Make the zip
+        shell: pwsh
+        env:
+          TAG: ${{ github.event.inputs.release_tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || 'dev' }}
+        run: |
+          $name = "VODShrink-$env:TAG-windows-x64"
+          New-Item -ItemType Directory -Force -Path $name | Out-Null
+          Copy-Item dist/VODShrink-no-ffmpeg.exe, vodshrink_gui.py, build_exe.bat, README.md, LICENSE -Destination $name
+          if (Test-Path pkg/VODShrink-with-ffmpeg.exe) { Copy-Item pkg/VODShrink-with-ffmpeg.exe -Destination $name }
+          Compress-Archive -Path $name -DestinationPath "$name.zip" -Force
+          "ZIP=$name.zip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: Attach to release
         shell: bash
         env:
@@ -43,4 +62,4 @@ jobs:
         run: |
           if [ -z "$TAG" ]; then echo "No release tag given; exe is available as a run artifact."; exit 0; fi
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "VOD Shrink $TAG" --notes-file docs/RELEASE_NOTES.md
-          gh release upload "$TAG" dist/VODShrink-no-ffmpeg.exe vodshrink_gui.py build_exe.bat --clobber
+          gh release upload "$TAG" dist/VODShrink-no-ffmpeg.exe vodshrink_gui.py build_exe.bat "$ZIP" --clobber
