@@ -1,0 +1,160 @@
+# Changelog
+
+All notable changes to VOD Shrink, newest first.
+
+**About the version numbers:** the program itself has no version number built in. The labels below (v0.1 to v0.7)
+were added afterwards, only to make this history easier to read, and they follow the order the features were built.
+Exact dates were not recorded.
+
+---
+
+## v0.7: Subtitles tab, smarter Delete original
+
+### Added
+- **Subtitles tab (third tab).**
+  - **Merge with no re-encoding:** video and audio are copied; subtitles become selectable tracks in MP4 (as MP4 text)
+    or MKV (SRT, ASS and WebVTT kept as they are). Several subtitle files at once, language and title per track,
+    default-track option, drag and drop.
+  - **Hard subs:** burn the first subtitle into the picture using the Shrink tab's encoder settings, with text size,
+    colour, bold and margin controls and a preview frame.
+  - **Many formats:** format is identified by ffmpeg, not by file extension. Old Windows-1252 and UTF-16 files are
+    converted to UTF-8 automatically. Picture-based subtitles (PGS, VobSub) are offered but experimental.
+  - Same safety pattern as shrinking: writes `.part`, checks length and track count, renames; problems are kept as
+    `_CHECK-ME`.
+
+### Changed
+- **Delete original no longer blocked by harmless notes.** Known-harmless messages (non-monotonic timestamps,
+  dangling chapter reference) no longer keep the original, so a long unattended queue frees space as intended.
+  Unfamiliar warnings still keep the original; real damage still gives `_CHECK-ME`. Same change in `vodshrink.py`.
+
+### Tested
+- Merge into MP4 and MKV and burn-in with real ffmpeg, across SRT, ASS, SSA, WebVTT, MicroDVD, SAMI, SubViewer,
+  RealText, cp1252 and UTF-16 files; preview frame alignment. All earlier tests re-run. The window itself could not be
+  rendered in the test environment.
+
+---
+
+## v0.6: Keep chapters
+
+### Added
+- **Keep chapters toggle (on by default)** in the Shrink Queue settings. Chapter markers such as Twitch's game-change
+  markers are now copied into the shrunk file. A real VOD showed the problem: its original had markers for
+  three game-change markers, and the v0.5 output had none.
+- `--drop-chapters` option in the command-line script (chapters are kept there by default too).
+
+### Changed
+- Reverses the v0.5 choice to always drop chapters (`-map_chapters -1`). That was a precaution against a dangling
+  chapter reference warning whose cause was never confirmed. If that harmless warning appears with chapters on, the file
+  is still kept (and, from v0.7, it no longer blocks Delete original).
+
+### Tested
+- Chaptered source through the real app flow with the toggle on (3 of 3 chapters kept, clean verify) and off (none),
+  a source without chapters, and the command-line script both ways. Not yet confirmed on a real VOD with the user's own
+  ffmpeg version.
+
+---
+
+## v0.5: Data-loss fix, more encoders, dark mode, drag and drop
+
+### Fixed (important)
+- **A finished encode could be thrown away by a harmless warning.** Deep verify treated *any* line of ffmpeg
+  output as a fatal decode error, and any failure then deleted the finished `.part` file. This destroyed a
+  roughly 25-hour encode of a 15-hour VOD when ffmpeg printed *"Referenced QT chapter track not found"*, a
+  chapter-metadata note that has nothing to do with the picture or sound.
+  - Output is now sorted into **real damage** (recognised signs such as "Invalid NAL unit", "Invalid data found",
+    "moov atom not found") and **harmless warnings**.
+  - Warnings never discard a file. They are logged to `name.mp4.verify.log`.
+  - Real problems keep the file as `name_CHECK-ME.mp4` and leave the original untouched.
+  - After encoding has finished, **nothing is deleted automatically** (apart from the case where the new file is
+    simply not smaller than the original).
+  - Stopping or closing the window during verification now keeps the finished encode.
+  - "Delete original" is skipped when verification had warnings.
+  - Skip logic and folder scans recognise `_CHECK-ME` files so a flagged encode is not redone or re-queued.
+  - Error text is no longer cut to the first line.
+  - The same fix was applied to the command-line script `vodshrink.py`.
+- Output files no longer copy chapter tracks from the source (`-map_chapters -1`), a precaution against the dangling
+  chapter reference. (Reversed in v0.6: chapters are kept by default again.)
+
+### Added
+- **More encoders**, each with a plain-English description in the list:
+  - AMD AMF HEVC and AMD AMF AV1 (Radeon GPUs)
+  - Intel QSV HEVC and Intel QSV AV1 (Intel GPUs)
+  - (SVT-AV1 and NVENC AV1 arrived in v0.4.)
+- **Speed dropdown** (Fast / Balanced / Smallest) that maps to each encoder's own presets.
+- **10-bit colour toggle** (not applied to x264).
+- **Dark / light mode** toggle, remembered between runs, defaults to your Windows setting, dark title bar on Windows.
+- **Drag and drop** of video files and folders onto the queue (and onto the Cut tab's preview). Windows only.
+- **`build_exe.bat` rewritten:** runs from its own folder, finds Python (`python` or `py`), checks the source file
+  exists, and lets you choose between *side by side* ffmpeg (small, fast) or *bundled* ffmpeg (one large file).
+  Uses Windows line endings so its labels work reliably.
+- Quality number range widened (1-255) so the AMD AMF AV1 scale fits.
+
+### Changed
+- The program finds ffmpeg next to the `.exe` first, then inside the bundled `.exe`, then on PATH.
+
+---
+
+## v0.4: AV1 and the preview player
+
+### Added
+- **Frame-by-frame preview player** in the Lossless Cut / Split tab:
+  - exact-frame picture, slider, -10 min / -1 min / -10 s / -1 s / one-frame buttons, "Go to" time box
+  - jump to previous or next keyframe
+  - silent low-resolution *Play preview* (about 12 fps)
+  - keyboard control: arrows, Shift, Ctrl, Space, I and O
+  - **Set START / Set END here** buttons, and a note showing the real keyframe where a lossless cut will begin
+  - **Snap START to keyframe**, and keyframe snapping on by default
+  - cut files are named with their start and end times
+- **SVT-AV1 (CPU)** and **NVENC AV1 (RTX 40/50)** encoders.
+- **Startup encoder check:** each encoder is test-encoded for half a second, and unusable ones are hidden with the
+  reason in the log.
+- Encoder notes under the settings (what each is good for, AV1 playback caveats).
+
+### Fixed
+- Cleaner failure messages in the encoder check (no more "Nothing was written" noise).
+- Progress parser no longer mistakes SVT-AV1's information lines for errors.
+
+---
+
+## v0.3: Quality-of-life fixes after first real use
+
+### Added
+- **Deep verify now shows its own progress:** a bar, percent, ETA and speed, the status "Deep verify NN%", and
+  log lines when encoding finishes and when the check passes. (Previously the bars sat at 100% with only a text
+  status, which looked frozen.)
+- **Quit and Stop confirmations:** closing the window or pressing Stop while working asks first, and tells you
+  what will be discarded. Closing now also stops ffmpeg so nothing is left running in the background.
+- **Hidden console window.** The program hides its own black console window when opened by double-click, and a
+  `.pyw` launcher (`VODShrink.pyw`) opens with no console at all.
+
+### Why
+Closing the console window had killed the program while ffmpeg kept running in the background, with nothing left to
+finish or rename the file.
+
+---
+
+## v0.2: Graphical version
+
+### Added
+- **Windows GUI** (`vodshrink_gui.py`):
+  - queue of files or whole folders, with Add files, Add folder, Remove selected, Clear all, Include subfolders
+  - per-file status, a bar for the current file and an overall bar, ETA and encode speed, and a log
+  - encoder (x265, NVENC HEVC, x264), quality level, fine-tune number
+  - toggles: copy audio, verify, deep verify, skip existing, delete original, shut down when finished
+  - output next to the original (with suffix) or into a chosen folder (structure mirrored)
+  - Stop button that cleanly discards the partial file
+  - Lossless Cut / Split tab (typed start and end times, or split into N-minute pieces)
+- `build_exe.bat` to build a single `VODShrink.exe`.
+
+---
+
+## v0.1: First version (command line)
+
+### Added
+- `vodshrink.py`: command-line tool wrapping ffmpeg.
+  - `shrink` re-encodes a file or folder tree to HEVC (x265, NVENC HEVC or x264) MP4.
+  - `cut` makes lossless cuts or equal-length splits without re-encoding.
+- Frame timing passed through unchanged and audio copied by default, to avoid desync on very long files.
+- Safety features from the start: output written to `.part`, checked (length, optional full decode) and only then
+  renamed; original deleted only if requested, verified and smaller; files that already have an output are
+  skipped so a queue can be resumed.
