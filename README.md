@@ -25,7 +25,7 @@ hundreds of files, showing progress, checking each result, and never touching yo
 - Nine encoders: x265, SVT-AV1, x264, NVENC (HEVC/AV1), AMD AMF (HEVC/AV1) and Intel QSV (HEVC/AV1). The app test-encodes each at startup and only shows the ones that work on your PC.
 - Built to avoid desync and glitches: frame timestamps passed through, audio copied untouched, first video and audio stream only.
 - Keeps chapter markers (such as Twitch game-change markers).
-- Safe-file pipeline: writes `.part`, verifies (length check, optional full-decode "Deep verify"), then renames. Finished encodes are never deleted automatically; doubtful ones are kept as `_CHECK-ME` with a log.
+- Safe-file pipeline: writes `.part`, verifies (length and frame-count check, optional full-decode "Deep verify"), then renames. Finished encodes are never deleted automatically; doubtful ones are kept as `_CHECK-ME` with a log.
 - Optional **Delete original**, only after verification passes, with known-harmless ffmpeg notes not blocking it, so long unattended queues free space.
 - Skip-existing so queues can be stopped and resumed; shut down the PC when finished; per-file and overall progress with ETA and speed.
 
@@ -161,7 +161,7 @@ These are sensible starting points, **not guarantees**. "No perceivable loss" de
 footage (fast game motion shows artifacts first). Test a short clip at a couple of values before a big queue.
 The AMD AMF and Intel QSV numbers in particular are untested estimates.
 
-**Speed**: *Fast*, *Balanced* or *Smallest (slowest)*. Slower = smaller files for the same quality, but takes longer.
+**Speed**: *Fast*, *Balanced* or *Smallest (slowest)*. Slower speeds search harder for efficient ways to store the picture and take longer. At the same Fine-tune number, a faster speed can give a slightly **smaller or larger** file, because it also changes how much fine detail is kept. On one real 9-hour VOD, *Fast* was 2.4x quicker and about 8% smaller than *Balanced* with no visible difference, but *Balanced* and slower speeds are the safer choice for grainy or dark footage.
 
 **10-bit color**: reduces banding in dark or gradient scenes and often shrinks files slightly. Ignored by x264.
 
@@ -171,7 +171,7 @@ The AMD AMF and Intel QSV numbers in particular are untested estimates.
 |---|---|---|
 | Copy audio untouched | On | Keeps the original audio stream. Safest for lip-sync. If the audio format can't go in an MP4 it is converted to AAC 160k automatically. |
 | Keep chapters (Twitch game-change markers) | On | Copies the chapter markers (for example a game name at 4:26:48) into the new file so you can still jump between games or segments. Turn it off to leave them out. |
-| Verify each result (length check) | On | Compares the new file's length with the original. |
+| Verify each result (length and frame count) | On | Compares the new file's length and its number of video frames with the original. Frame timing is passed through, so the counts should match exactly. |
 | Deep verify (full decode) | Off | Decodes the whole new file looking for corruption. Thorough but slow (roughly an hour on a 15-hour VOD, estimated from one real run). |
 | Skip files that already have an output | On | Lets you stop and resume a queue. |
 | Delete original after verified and smaller | Off | Deletes the source only after all checks pass, the new file is smaller, **and** verification found nothing unfamiliar. Known-harmless notes (timestamp or chapter-reference messages) do not block it, so unattended queues free space. Asks you to confirm first. |
@@ -204,6 +204,7 @@ long files.
 |---|---|---|
 | `Done: 23 GB → 9 GB (-60%)` | All good. | New file kept. |
 | `... ignored harmless warnings` | ffmpeg printed notes that are not about picture or sound (for example a chapter-metadata or timestamp note). | New file kept. Notes saved to `name.mp4.verify.log`. If "Delete original" is on, the original **is** deleted for these known-harmless notes. A warning the program doesn't recognise keeps the original (`original KEPT (unfamiliar warning)`). |
+| `... · frame count differs: source N, output M` | A handful of frames (10 or fewer) are missing or extra. | New file kept. The original is kept too, even if "Delete original" is on, so you can look. |
 | `CHECK FILE: ...` | A real problem was detected (for example corruption signs or a length mismatch). | New file kept as `name_CHECK-ME.mp4`. Original untouched. Details in the log and `.verify.log`. |
 | `Kept original (output not smaller)` | The new file was not smaller. | New file removed, original kept. |
 | `Failed: ...` | Encoding itself failed. | Partial `.part` file removed. |
@@ -356,15 +357,18 @@ These come from the author's own runs on one AMD Strix Halo PC with x265, Balanc
 | 5 h 07 min | 18.57 GB | 9.00 GB | 52% |
 | 6 h 27 min | 23.65 GB | 4.54 GB | 81% |
 | 14 h 53 min | 54.96 GB | 21.54 GB | 61% |
+| 9 h 02 min (Balanced speed) | 32.99 GB | 18.18 GB | 45% |
+| 9 h 02 min (same VOD, Fast speed) | 32.99 GB | 16.64 GB | 50% |
 | 50 min (mostly a still image) | 2.98 GB | 0.28 GB | 90% |
 
-Side-by-side screenshots in high motion and busy menus looked identical, audio streams matched, and chapters were kept. Encoding ran at about 0.6x real time on the CPU for long VODs, and Deep verify added roughly 30% more time. Savings depend heavily on the content: still or chatty streams shrink most.
+Side-by-side screenshots in high motion and busy menus looked identical, audio streams matched, and chapters were kept. Encoding ran at about 0.6x real time on the CPU at Balanced for long VODs, and Deep verify added roughly 30% more time. On the 9-hour VOD, Balanced took 17 h 58 min and Fast 7 h 34 min, both including Deep verify, and both outputs had exactly the same number of video frames as the original. Savings depend heavily on the content: still or chatty streams shrink most.
 
 ---
 
 ## Changelog summary
 Full details are in `docs/CHANGELOG.md`.
 
+- **v0.8:** Verify now also compares video frame counts between the original and the new file (a few frames off keeps the original; more flags the file). README clarified: faster speeds are not always larger, and real results for the Fast speed.
 - **v0.7:** Subtitles tab (merge with no re-encoding, or burn in; many formats). Delete original no longer blocked by known-harmless warnings.
 - **v0.6:** Keep chapters toggle (on by default).
 - **v0.5:** Data-loss fix: a harmless warning could discard a finished encode; now only real damage flags a file and finished encodes are never auto-deleted. AMD AMF and Intel QSV encoders, Speed and 10-bit options, dark mode, drag and drop, rewritten `build_exe.bat`.

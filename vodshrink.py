@@ -26,6 +26,19 @@ def probe(path):
     return json.loads(r.stdout)
 
 
+def count_frames(path):
+    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-count_packets",
+                        "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", str(path)],
+                       capture_output=True, text=True)
+    txt = r.stdout.strip().split()
+    if r.returncode or not txt or not txt[0].isdigit():
+        raise RuntimeError("couldn't count frames")
+    return int(txt[0])
+
+
+FRAME_SLACK = 10     # a few frames off: keep the file and the original; more than this: treat as damage
+
+
 def duration(info):
     return float(info["format"].get("duration") or 0)
 
@@ -126,11 +139,22 @@ def shrink_one(src, dst, args):
         part.unlink(missing_ok=True)      # incomplete encode: nothing worth keeping
         raise
     # From here the finished encode is NEVER deleted automatically.
-    problems, warn = [], []
+    problems, warn, fc_note = [], [], []
     try:
         out = probe(part)
         if abs(duration(out) - total) > max(2.0, total * 0.0005):
             problems.append(f"duration mismatch: {total:.1f}s vs {duration(out):.1f}s")
+        try:
+            sn, on = count_frames(src), count_frames(part)
+            if sn != on:
+                msg = f"frame count differs: source {sn:,}, output {on:,} ({on - sn:+,})"
+                if abs(on - sn) <= FRAME_SLACK:
+                    fc_note.append(msg)
+                    print("  note: " + msg)
+                else:
+                    problems.append(msg)
+        except Exception as e:
+            print(f"  frame count check skipped: {e}")
         if args.deep_verify:
             print("  deep-verifying (full decode)...")
             r = subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-i", str(part), "-map", "0:v:0",
@@ -157,7 +181,7 @@ def shrink_one(src, dst, args):
         return old, old
     part.replace(dst)
     print(f"  {old/1e9:.2f} GB -> {new/1e9:.2f} GB  (saved {100 - new/old*100:.0f}%)")
-    if args.delete_original and unknown_warnings(warn):
+    if args.delete_original and (unknown_warnings(warn) or fc_note):
         print("  original KEPT (unfamiliar verification warning; delete it yourself once you've checked the output)")
     elif args.delete_original:
         src.unlink()

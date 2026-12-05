@@ -95,6 +95,29 @@ def dur_of(info):
     return float(info["format"].get("duration") or 0)
 
 
+def count_video_frames(path):
+    """Number of video packets (= frames) in the first video stream, straight from the file's index."""
+    r = subprocess.run([FFPROBE, "-v", "error", "-select_streams", "v:0", "-count_packets", "-show_entries",
+                        "stream=nb_read_packets", "-of", "csv=p=0", str(path)], capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", creationflags=NOWIN)
+    txt = r.stdout.strip().split()
+    if r.returncode or not txt or not txt[0].isdigit():
+        raise RuntimeError(r.stderr.strip()[:100] or "couldn't count frames")
+    return int(txt[0])
+
+
+FRAME_SLACK = 10     # a few frames off is kept-and-flagged; more than this is treated as damage
+
+
+def frame_check(src_n, out_n):
+    """-> (problem or None, note or None). Passthrough timing means the counts should match exactly."""
+    if src_n == out_n:
+        return None, None
+    diff = out_n - src_n
+    msg = f"frame count differs: source {src_n:,}, output {out_n:,} ({diff:+,})"
+    return (None, msg) if abs(diff) <= FRAME_SLACK else (msg, None)
+
+
 def fmt(s):
     s = max(0, int(s))
     return f"{s // 3600:02d}:{s % 3600 // 60:02d}:{s % 60:02d}"
@@ -1078,7 +1101,7 @@ class App(tk.Tk):
                     P(("prog", name, frac, eta, speed, (done + d * frac) / total if total else 0, iid))
                 eng.run(cmd, d, prog)
                 encoded = True            # from here on the output is precious: it is NEVER auto-deleted
-                problems, warns = [], []
+                problems, warns, fc_notes = [], [], []
                 if cfg["verify"]:
                     P(("row", iid, "status", "Verifying..."))
                     try:
@@ -1087,6 +1110,15 @@ class App(tk.Tk):
                             problems.append(f"length differs: source {fmt(d)}, output {fmt(got)}")
                     except Exception as e:
                         problems.append(f"couldn't read the new file's length: {e}")
+                    P(("row", iid, "status", "Verifying (frame count)..."))
+                    try:
+                        bad_fc, note_fc = frame_check(count_video_frames(src), count_video_frames(part))
+                        if bad_fc:
+                            problems.append(bad_fc)
+                        if note_fc:
+                            fc_notes.append(note_fc)
+                    except Exception as e:      # can't count: not evidence of damage, so just say so
+                        P(("log", f"Frame count check skipped: {str(e)[:100]}"))
                 if cfg["deep"]:
                     P(("row", iid, "status", "Deep verify 0%"))
                     P(("log", f"Encoding finished. Deep verify started (full decode): {src.name}"))
@@ -1135,7 +1167,10 @@ class App(tk.Tk):
                     msg = f"Done: {gb(old)} → {gb(new)} (-{100 - new / old * 100:.0f}%)"
                     if warns:
                         msg += " · ignored harmless warnings"
-                    odd = unknown_warnings(warns)
+                    odd = unknown_warnings(warns) + fc_notes
+                    if fc_notes:
+                        msg += " · " + fc_notes[0]
+                        P(("log", "Note: " + fc_notes[0]))
                     if cfg["delete"] and not odd:
                         src.unlink()
                         msg += " · original deleted"

@@ -2,9 +2,34 @@
 
 All notable changes to VOD Shrink, newest first.
 
-**About the version numbers:** the program itself has no version number built in. The labels below (v0.1 to v0.7)
+**About the version numbers:** the program itself has no version number built in. The labels below (v0.1 to v0.8)
 were added afterwards, only to make this history easier to read, and they follow the order the features were built.
 Exact dates were not recorded.
+
+---
+
+## v0.8: Frame-count check
+
+### Added
+- **Frame-count verification.** After encoding, the number of video frames in the new file is compared with the
+  source (read from the file index with ffprobe, so it is quick). Because frame timing is passed through, they should
+  match exactly.
+  - Exact match: nothing to report.
+  - Off by 10 frames or fewer: the new file is kept, noted in the status line and log, and the original is **kept**
+    even if "Delete original" is ticked, so you can check.
+  - Off by more than 10: treated as damage; the file is kept as `_CHECK-ME` and the original is untouched.
+  - If the frames can't be counted, the check is skipped with a log line (it is not treated as damage).
+  - Also added to the command-line script.
+
+### Changed
+- README: the Speed setting no longer claims slower always means smaller. A real 9-hour VOD gave a smaller file at the
+  Fast speed (16.64 GB) than at Balanced (18.18 GB) at the same quality number, because faster speeds also reduce how much
+  fine detail is kept. Added real results for both.
+
+### Tested
+- Real ffmpeg runs with simulated mismatches (exact, 2 frames off, 50 frames off, counter failure) through the app's
+  queue; the command-line script; all earlier tests re-run. On the user's PC, a Fast and a Balanced re-encode of a 9-hour
+  VOD had the same frame count as the original (1,950,951).
 
 ---
 

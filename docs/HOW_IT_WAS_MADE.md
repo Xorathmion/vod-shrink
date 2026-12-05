@@ -93,6 +93,7 @@ Everything is in one Python file, `vodshrink_gui.py`, so it is easy to copy and 
   That is how a PC without an NVIDIA card never sees NVENC in the list.
 
 ### 4.6 Verification
+- After the length check, `count_video_frames()` reads each file's packet count with ffprobe and `frame_check()` compares source and output. This came from a real case where MediaInfo showed an odd frame-gap statistic on one re-encode; counting frames by hand showed nothing was lost, and the check was then built in.
 - `classify_verify()` sorts ffmpeg's output lines into **real damage** (matching a list of known corruption
   signatures) and **harmless warnings** (everything else). Only real damage flags a file.
 
