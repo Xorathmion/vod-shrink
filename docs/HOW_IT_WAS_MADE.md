@@ -118,7 +118,19 @@ Everything is in one Python file, `vodshrink_gui.py`, so it is easy to copy and 
   or converted to SRT for MKV. Burning uses ffmpeg's `subtitles` filter (libass) and the Shrink tab's encoder.
 - The preview shifts timestamps so the chosen moment lines up with the subtitle's own clock.
 
-### 4.10 Packaging
+### 4.10 Chunked mode, estimates and samples
+- **Chunked encoding** splits by *time*, not by file position. Pieces are cut with `-copyts` and a `trim` filter so every frame
+  keeps its original timestamp (plus one fixed second of padding so the transport stream never sees negative times), are
+  stored as MPEG-TS pieces, concatenated byte-for-byte, and the original audio, metadata and chapters are added in the same
+  final step. Boundaries sit halfway between two frames so a frame can't land in two pieces.
+- A first version that seeked with `-ss` lost one frame at every seam. The per-piece frame count caught it in the first test run.
+  Lesson: check the thing you are afraid of, not just the final length.
+- Finished pieces and a small `plan.json` live in a `.chunks` folder, which is how resume works; a changed source or setting
+  invalidates it.
+- The **size estimate** is just bytes written so far divided by progress. The **Sample Test** encodes short slices with the
+  current settings and compares the bitrate with a stream-copy of the same slice.
+
+### 4.11 Packaging
 - `build_exe.bat` uses **PyInstaller** to turn the Python file into `VODShrink.exe`, with no console window.
 
 ---

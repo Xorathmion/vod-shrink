@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """VOD Shrink - GUI for shrinking Twitch VODs (HEVC / AV1 / H.264) and lossless cutting with a frame preview.
 Needs ffmpeg.exe + ffprobe.exe next to this program or on PATH. Python 3.8+, no pip packages."""
-import codecs, json, os, queue, re, shutil, subprocess, sys, tempfile, threading, time
+import array, bisect, codecs, concurrent.futures, json, os, queue, re, shutil, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
@@ -588,6 +588,239 @@ class Engine:
             self.proc.kill()
 
 
+# ---------- chunked encoding (optional) ----------
+# The video is split by TIME into pieces. Each piece is encoded on its own (several at once), checked, and kept on
+# disk as it finishes, so a stopped run resumes where it left off and a bad piece is redone alone. The pieces keep
+# the ORIGINAL timestamps (shifted by one fixed pad), are joined byte-for-byte, and the audio is taken from the
+# original file in one piece, so audio is never cut and can't glitch at a join.
+CHUNK_ENCODERS = {"x265", "x264", "nvenc", "amf", "qsv"}      # H.264 / HEVC only (MPEG-TS can't hold AV1 well)
+CHUNK_PAD = 1.0                                               # seconds added to every piece, removed when joined
+CHUNK_EXT = ".vchunk"                                         # not a video extension, so folder scans ignore it
+CHUNK_TOL_MS = 2.0                                            # allowed difference between source and output frame times
+
+
+def video_pts(path, cancel=lambda: False):
+    """Sorted presentation times (seconds) of every video frame, read from the file's packet index."""
+    p = subprocess.Popen([FFPROBE, "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time",
+                          "-of", "csv=p=0", str(path)], stdout=subprocess.PIPE, text=True, encoding="utf-8",
+                         errors="replace", creationflags=NOWIN)
+    a = array.array("d")
+    for line in p.stdout:
+        line = line.strip().strip(",")
+        if line and line != "N/A":
+            try:
+                a.append(float(line))
+            except ValueError:
+                pass
+        if cancel():
+            p.kill()
+            raise InterruptedError
+    p.wait()
+    if p.returncode or not a:
+        raise RuntimeError("couldn't read the video's frame times")
+    return array.array("d", sorted(a))
+
+
+def plan_chunks(S, L):
+    """Split frame times S into pieces of about L seconds. Boundaries sit halfway between two frames so a frame
+    can never land in two pieces. -> list of dicts: i, bs/be (keep frames with bs <= time < be), lo, hi, first."""
+    S0, span = S[0], S[-1] - S[0]
+    n = max(1, int(span // L) + (1 if span % L > L * 0.25 else 0))
+    los = [0]
+    for i in range(1, n):
+        lo = bisect.bisect_left(S, S0 + i * L)
+        while 0 < lo < len(S) and S[lo] <= S[lo - 1]:
+            lo += 1
+        if lo >= len(S) or lo <= los[-1]:
+            break
+        los.append(lo)
+    his = los[1:] + [len(S)]
+    out = []
+    for i, (lo, hi) in enumerate(zip(los, his)):
+        bs = S[0] - 0.01 if lo == 0 else (S[lo - 1] + S[lo]) / 2
+        be = S[-1] + 1.0 if hi == len(S) else (S[hi - 1] + S[hi]) / 2
+        out.append(dict(i=i, bs=bs, be=be, lo=lo, hi=hi,
+                        first=S[lo], frames=hi - lo, dur=(S[hi - 1] - S[lo]) + (S[hi - 1] - S[max(lo, hi - 2)] or 0.0167)))
+    return out
+
+
+def chunk_signature(src, cfg, L):
+    st = Path(src).stat()
+    return [Path(src).name, st.st_size, int(st.st_mtime), cfg["enc"], cfg["q"], cfg["speed"], bool(cfg["ten"]), L]
+
+
+def audit_timestamps(S, out_path, cancel=lambda: False):
+    """Compare every output frame time with the source's. -> (problem text or None, max deviation in ms)."""
+    O = video_pts(out_path, cancel)
+    if len(O) != len(S):
+        return f"frame count differs after joining: source {len(S):,}, output {len(O):,}", 0.0
+    worst, at = 0.0, 0
+    for k in range(len(S)):
+        d = abs(S[k] - O[k])
+        if d > worst:
+            worst, at = d, k
+    ms = worst * 1000
+    if ms > CHUNK_TOL_MS:
+        return f"frame times drift by up to {ms:.1f} ms (around {fmt(S[at])}) after joining", ms
+    return None, ms
+
+
+def encode_chunked(src, info, cfg, part, work_dir, eng, log, prog):
+    """Encode `src` into `part` (an MP4) in pieces. Returns a list of problems (empty = clean).
+    Raises InterruptedError when stopped (finished pieces are kept) and RuntimeError when a piece keeps failing."""
+    src, part, work_dir = Path(src).resolve(), Path(part), Path(work_dir)
+    L = float(cfg.get("chunk_sec") or cfg.get("chunk_min", 60) * 60)
+    par = max(1, int(cfg.get("chunk_par", 2)))
+    dur = dur_of(info)
+    cancel = lambda: eng.cancel
+    log(f"Chunked mode: reading frame times of {src.name} ...")
+    S = video_pts(src, cancel)
+    plan = plan_chunks(S, L)
+    n = len(plan)
+    sig = chunk_signature(src, cfg, L)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    man_path = work_dir / "plan.json"
+    done = {}
+    try:
+        man = json.loads(man_path.read_text(encoding="utf-8"))
+        if man.get("sig") == sig and man.get("n") == n:
+            done = {int(k): v for k, v in man.get("done", {}).items()}
+        else:
+            log("Chunked mode: settings or source changed since the last run, starting the pieces over.")
+            for f in work_dir.glob("*" + CHUNK_EXT + "*"):
+                f.unlink(missing_ok=True)
+    except Exception:
+        pass
+    done = {i: sz for i, sz in done.items() if (work_dir / f"c{i:03d}{CHUNK_EXT}").exists()
+            and (work_dir / f"c{i:03d}{CHUNK_EXT}").stat().st_size == sz}
+    lock = threading.Lock()
+
+    def save_manifest():
+        tmp = man_path.with_name("plan.json.tmp")
+        tmp.write_text(json.dumps(dict(sig=sig, n=n, done={str(k): v for k, v in done.items()})), encoding="utf-8")
+        tmp.replace(man_path)
+    save_manifest()
+    total_d = sum(c["dur"] for c in plan) or 1.0
+    frac = {c["i"]: (1.0 if c["i"] in done else 0.0) for c in plan}
+    f0 = sum(frac[c["i"]] * c["dur"] for c in plan) / total_d
+    t_start = time.time()
+    engs, state = [], dict(failed=None, running=True)
+    if done:
+        log(f"Chunked mode: resuming, {len(done)} of {n} pieces already finished.")
+    log(f"Chunked mode: {n} piece(s) of about {fmt(L)}, {par} at a time.")
+
+    def report(extra_bytes=0):
+        with lock:
+            f = sum(frac[c["i"]] * c["dur"] for c in plan) / total_d
+            el = max(0.001, time.time() - t_start)
+            fs = f - f0
+            eta = el * (1 - f) / fs if fs > 0.002 else 0
+            sp = f"{fs * dur / el:.2f}x" if fs > 0 else ""
+            cur = sum(p.stat().st_size for p in work_dir.glob("*" + CHUNK_EXT + "*") if p.exists())
+        prog(min(0.95, f * 0.95), eta, sp, cur)
+
+    def watcher():
+        while state["running"]:
+            if eng.cancel:
+                for e in list(engs):
+                    e.stop()
+            time.sleep(0.25)
+    threading.Thread(target=watcher, daemon=True).start()
+
+    def do_chunk(c):
+        i = c["i"]
+        if i in done:
+            return
+        out, tmp = work_dir / f"c{i:03d}{CHUNK_EXT}", work_dir / f"c{i:03d}{CHUNK_EXT}.part"
+        adj, last = 0.0, ""
+        for attempt in range(1, 4):
+            if eng.cancel or state["failed"]:
+                return
+            e = Engine()
+            engs.append(e)
+            try:
+                # -copyts keeps the original frame times; -ss only jumps near the piece and trim keeps the exact frames
+                cmd = ["-hide_banner", "-nostdin", "-y", "-copyts"] \
+                      + (["-ss", f"{max(0.0, c['bs'] - 0.5):.6f}"] if c["lo"] > 0 else []) \
+                      + ["-i", str(src), "-map", "0:v:0", "-an", "-sn", "-dn", "-map_chapters", "-1",
+                         "-vf", f"trim=start={c['bs']:.6f}:end={c['be']:.6f}", "-fps_mode", "passthrough"]
+                va = video_args(cfg)
+                while "-tag:v" in va:
+                    k = va.index("-tag:v")
+                    del va[k:k + 2]
+                cmd += va + ["-output_ts_offset", f"{CHUNK_PAD + adj:.6f}", "-f", "mpegts",
+                             "-mpegts_copyts", "1", "-muxdelay", "0", "-muxpreload", "0", str(tmp)]
+
+                def cb(fr, et, sp, i=i):
+                    frac[i] = fr * 0.97
+                    report()
+                e.run(cmd, c["dur"], cb)
+                got = video_pts(tmp)
+                if len(got) != c["frames"]:
+                    raise ValueError(f"piece {i + 1} has {len(got):,} frames, expected {c['frames']:,}")
+                delta = (c["first"] + CHUNK_PAD) - got[0]
+                if abs(delta) > 0.0005:
+                    adj += delta
+                    raise ValueError(f"piece {i + 1} timestamps were off by {delta * 1000:.1f} ms (corrected, retrying)")
+                if cfg.get("deep"):
+                    e2 = Engine()
+                    engs.append(e2)
+                    e2.run(["-hide_banner", "-nostdin", "-f", "mpegts", "-i", str(tmp), "-map", "0:v:0", "-f", "null", "-"],
+                           c["dur"], lambda *a: None)
+                    bad, _ = classify_verify(e2.errs)
+                    if bad:
+                        raise ValueError(f"piece {i + 1} has decode errors: {bad[0][:80]}")
+                tmp.replace(out)
+                with lock:
+                    done[i] = out.stat().st_size
+                    frac[i] = 1.0
+                    save_manifest()
+                log(f"Chunked mode: piece {i + 1} of {n} finished and checked ({len(done)} of {n} done).")
+                report()
+                return
+            except InterruptedError:
+                tmp.unlink(missing_ok=True)
+                return
+            except Exception as ex:
+                last = str(ex)[:160]
+                tmp.unlink(missing_ok=True)
+                frac[i] = 0.0
+                log(f"Chunked mode: piece {i + 1} failed attempt {attempt} of 3: {last}")
+        state["failed"] = f"piece {i + 1} of {n} failed 3 times: {last}"
+
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=par) as ex:
+            list(ex.map(do_chunk, plan))
+    finally:
+        state["running"] = False
+    if eng.cancel:
+        raise InterruptedError("stopped")
+    if state["failed"]:
+        raise RuntimeError(state["failed"])
+    # ---- join: pieces are concatenated byte-for-byte; audio, metadata and chapters come from the original ----
+    log("Chunked mode: joining the pieces and adding the original audio ...")
+    names = [f"c{c['i']:03d}{CHUNK_EXT}" for c in plan]
+    va = video_args(cfg)
+    tag = ["-tag:v", "hvc1"] if "hvc1" in va else []
+    cmd = ["-hide_banner", "-nostdin", "-y", "-copyts", "-itsoffset", f"{-CHUNK_PAD:.3f}", "-f", "mpegts",
+           "-i", "concat:" + "|".join(names), "-copyts", "-i", str(src), "-map", "0:v:0", "-map", "1:a:0?",
+           "-map_metadata", "1", "-map_chapters", "1" if cfg.get("chapters", True) else "-1", "-dn", "-sn",
+           "-c:v", "copy"] + tag + audio_opts(info, cfg.get("copy", True)) + ["-f", "mp4", str(part)]
+    eng.run(cmd, dur, lambda f, e, sp: prog(0.95 + f * 0.04, 0, sp, None), cwd=str(work_dir))
+    problems = []
+    log("Chunked mode: checking that every frame sits at its original time ...")
+    prob, ms = audit_timestamps(S, part, cancel)
+    if prob:
+        problems.append(prob)
+    else:
+        log(f"Chunked mode: timing check passed (largest difference {ms:.2f} ms over {len(S):,} frames).")
+    if not problems:
+        shutil.rmtree(work_dir, ignore_errors=True)
+    else:
+        log(f"Chunked mode: pieces kept for inspection in {work_dir}")
+    return problems
+
+
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -608,6 +841,7 @@ class App(tk.Tk):
         self.pend_busy = False
         self._scale_lock = False
         self._img = None
+        self.est_text, self.est_all = "", ""     # live size-estimate text for the progress labels
         self.sub_rows = {}                 # Subtitles tab: tree iid -> dict(path, codec, kind, lang, title)
         self.sub_order = []                # iids in the order they will become tracks
         self.sty = ttk.Style()
@@ -729,6 +963,7 @@ class App(tk.Tk):
         enable_file_drop(self.canvas, self.drop_cut)
         enable_file_drop(self.t2, self.drop_cut)
         enable_file_drop(self.t3, self.drop_subs)
+        enable_file_drop(self.t4, self.drop_sample)
         enable_file_drop(self.tree_s, self.drop_subs)
         if os.name == "nt" and not ok:
             self.say("Drag & drop isn't available on this system. Use the Add buttons instead.")
@@ -760,13 +995,15 @@ class App(tk.Tk):
         ttk.Checkbutton(top, text="☾ Dark mode", variable=self.dark, command=self.apply_theme).pack(side="right")
         nb = ttk.Notebook(self)
         nb.pack(fill="both", expand=True, padx=8, pady=8)
-        self.t1, self.t2, self.t3 = ttk.Frame(nb), ttk.Frame(nb), ttk.Frame(nb)
+        self.t1, self.t2, self.t3, self.t4 = ttk.Frame(nb), ttk.Frame(nb), ttk.Frame(nb), ttk.Frame(nb)
         nb.add(self.t1, text="  Shrink Queue  ")
+        nb.add(self.t4, text="  Sample Test  ")
         nb.add(self.t2, text="  Lossless Cut / Split  ")
         nb.add(self.t3, text="  Subtitles  ")
         self.build_shrink(self.t1)
         self.build_cut(self.t2)
         self.build_subs(self.t3)
+        self.build_sample(self.t4)
         ttk.Label(self, text="Tip: originals are never touched unless 'Delete original' is ticked, "
                   "and only after the new file is verified.").pack(pady=(0, 6))
 
@@ -824,7 +1061,7 @@ class App(tk.Tk):
         self.shutdown = tk.BooleanVar(value=False)
         toggles = [("Copy audio untouched (safest for sync)", self.copy_audio),
                    ("Keep chapters (Twitch game-change markers)", self.chapters),
-                   ("Verify each result (length check)", self.verify),
+                   ("Verify each result (length + frame count)", self.verify),
                    ("Deep verify: full decode (slow, finds glitches)", self.deep),
                    ("Skip files that already have an output", self.skip),
                    ("Delete original after verified & smaller", self.delete),
@@ -832,6 +1069,17 @@ class App(tk.Tk):
         for i, (t, v) in enumerate(toggles):
             ttk.Checkbutton(opt, text=t, variable=v).grid(row=2 + i // 2, column=(i % 2) * 3,
                                                          columnspan=3, sticky="w", padx=8, pady=1)
+
+        self.chunked = tk.BooleanVar(value=False)
+        self.chunk_min = tk.IntVar(value=60)
+        self.chunk_par = tk.IntVar(value=2)
+        ch = ttk.Frame(opt)
+        ch.grid(row=5, column=3, columnspan=3, sticky="w", padx=8)
+        ttk.Checkbutton(ch, text="Chunked (faster, resumable)", variable=self.chunked).pack(side="left")
+        ttk.Label(ch, text="piece min:").pack(side="left", padx=(6, 0))
+        ttk.Spinbox(ch, from_=10, to=240, textvariable=self.chunk_min, width=4).pack(side="left", padx=2)
+        ttk.Label(ch, text="at once:").pack(side="left", padx=(6, 0))
+        ttk.Spinbox(ch, from_=1, to=6, textvariable=self.chunk_par, width=3).pack(side="left", padx=2)
 
         self.outmode = tk.StringVar(value="beside")
         self.outdir = tk.StringVar()
@@ -1032,6 +1280,7 @@ class App(tk.Tk):
         cfg = dict(enc=PRESETS[self.enc.get()][0], q=self.q_val.get(), copy=self.copy_audio.get(),
                    speed=SPEEDS.index(self.speed.get()), ten=self.ten.get(), chapters=self.chapters.get(),
                    verify=self.verify.get(), deep=self.deep.get(), skip=self.skip.get(),
+                   chunked=self.chunked.get(), chunk_min=self.chunk_min.get(), chunk_par=self.chunk_par.get(),
                    delete=self.delete.get(), shut=self.shutdown.get(),
                    out=self.outdir.get() if self.outmode.get() == "folder" else "")
         todo = [(i, j) for i, j in self.jobs.items()
@@ -1055,6 +1304,14 @@ class App(tk.Tk):
     def work(self, todo, cfg):
         P = self.q.put
         eng, saved, ok, flagged, t0 = self.eng, 0, 0, 0, time.time()
+        out_total = 0
+        order = [iid for iid, _ in todo]
+        sizes = {}
+        for iid, j in todo:
+            try:
+                sizes[iid] = j["src"].stat().st_size
+            except OSError:
+                sizes[iid] = 0
         infos, total = {}, 0
         for iid, j in todo:
             try:
@@ -1097,11 +1354,46 @@ class App(tk.Tk):
                        "-fps_mode", "passthrough"] + video_args(cfg) + aud + \
                       ["-f", "mp4", str(part)]
 
-                def prog(frac, eta, speed, iid=iid, d=d, name=src.name):
+                est = {"t": 0.0, "warned": False}
+
+                def prog(frac, eta, speed, cur=None, iid=iid, d=d, name=src.name, part=part, src=src):
                     P(("prog", name, frac, eta, speed, (done + d * frac) / total if total else 0, iid))
-                eng.run(cmd, d, prog)
+                    now = time.time()
+                    if frac >= 0.02 and now - est["t"] >= 3:      # live size estimate: bytes written so far / progress
+                        est["t"] = now
+                        try:
+                            cur = part.stat().st_size if cur is None else cur
+                            proj = cur / frac
+                            free = shutil.disk_usage(part.parent).free
+                            ratio = proj / max(1, sizes.get(iid, 0)) if sizes.get(iid) else 0
+                            later = sum(sizes[i] for i in order[order.index(iid) + 1:] if i in infos)
+                            queue_out = out_total + proj + later * ratio
+                            low = (proj - cur) > free * 0.97
+                            P(("est", proj, free, queue_out, low))
+                            if low and not est["warned"]:
+                                est["warned"] = True
+                                P(("log", f"WARNING: low disk space. {name} needs about {gb(proj - cur)} more but only "
+                                          f"{gb(free)} is free on the output drive. Free some space or stop."))
+                        except Exception:
+                            pass
+                chunk_problems = []
+                use_chunks = False
+                if cfg.get("chunked"):
+                    why = None
+                    if cfg["enc"] not in CHUNK_ENCODERS:
+                        why = "chunked mode supports HEVC and H.264 encoders only"
+                    elif d < 1.5 * float(cfg.get("chunk_sec") or cfg.get("chunk_min", 60) * 60):
+                        why = "the video is shorter than one and a half pieces"
+                    use_chunks = why is None
+                    if why:
+                        P(("log", f"{src.name}: chunked mode not used ({why}); encoding in one go."))
+                if use_chunks:
+                    chunk_problems = encode_chunked(src, info, cfg, part, dst.with_name(dst.name + ".chunks"), eng,
+                                                    lambda m: P(("log", m)), prog)
+                else:
+                    eng.run(cmd, d, prog)
                 encoded = True            # from here on the output is precious: it is NEVER auto-deleted
-                problems, warns, fc_notes = [], [], []
+                problems, warns, fc_notes = list(chunk_problems), [], []
                 if cfg["verify"]:
                     P(("row", iid, "status", "Verifying..."))
                     try:
@@ -1153,6 +1445,7 @@ class App(tk.Tk):
                     final = check_name(dst)
                     part.replace(final)
                     flagged += 1
+                    out_total += new
                     msg = "CHECK FILE: " + problems[0]
                     P(("row", iid, "size", gb(new)))
                     P(("row", iid, "status", msg[:110]))
@@ -1163,6 +1456,7 @@ class App(tk.Tk):
                 else:
                     part.replace(dst)
                     saved += old - new
+                    out_total += new
                     ok += 1
                     msg = f"Done: {gb(old)} → {gb(new)} (-{100 - new / old * 100:.0f}%)"
                     if warns:
@@ -1189,6 +1483,8 @@ class App(tk.Tk):
                 else:
                     part.unlink(missing_ok=True)
                     P(("row", iid, "status", "Stopped"))
+                    if dst.with_name(dst.name + ".chunks").exists():
+                        P(("log", "Stopped. The finished pieces were kept; start the queue again to continue from them."))
                 break
             except Exception as e:
                 if encoded and part.exists():          # something odd AFTER encoding: never throw it away
@@ -1507,6 +1803,153 @@ class App(tk.Tk):
             P(("cdone", f"Done → {out}{note}"))
         except Exception as e:
             P(("cdone", f"Failed: {e}"))
+
+    # ---------- sample test tab ----------
+    def build_sample(self, p):
+        self.t_file = tk.StringVar()
+        self.t_min = tk.IntVar(value=3)
+        self.t_spots = tk.StringVar(value="3 spots (near start, middle, near end)")
+        self.t_folder = None
+        f = ttk.Frame(p)
+        f.pack(fill="both", expand=True, padx=10, pady=8)
+        ttk.Label(f, text="Try your current settings on a few minutes of a VOD before committing to a long run. "
+                  "It uses the encoder, quality, speed and 10-bit choices from the Shrink Queue tab, and shows how "
+                  "big the whole file would be and about how long it would take.", wraplength=900, justify="left").pack(
+            anchor="w", pady=(0, 8))
+        r = ttk.Frame(f)
+        r.pack(fill="x")
+        ttk.Label(r, text="Video file:").pack(side="left")
+        ttk.Entry(r, textvariable=self.t_file).pack(side="left", fill="x", expand=True, padx=4)
+        ttk.Button(r, text="Browse", command=self.browse_sample).pack(side="left")
+        o = ttk.Frame(f)
+        o.pack(fill="x", pady=6)
+        ttk.Label(o, text="Minutes per spot:").pack(side="left")
+        ttk.Spinbox(o, from_=1, to=10, textvariable=self.t_min, width=4).pack(side="left", padx=4)
+        ttk.Label(o, text="Where:").pack(side="left", padx=(12, 0))
+        ttk.Combobox(o, textvariable=self.t_spots, state="readonly", width=38,
+                     values=["1 spot (middle)", "3 spots (near start, middle, near end)"]).pack(side="left", padx=4)
+        b = ttk.Frame(f)
+        b.pack(fill="x", pady=4)
+        self.t_btn = ttk.Button(b, text="▶ Run sample test", command=self.start_sample)
+        self.t_btn.pack(side="left")
+        self.t_stop = ttk.Button(b, text="■ Stop", command=self.stop_sample, state="disabled")
+        self.t_stop.pack(side="left", padx=4)
+        self.t_open = ttk.Button(b, text="Open sample files", command=self.open_sample_folder, state="disabled")
+        self.t_open.pack(side="left", padx=4)
+        ttk.Label(b, text="Your video is never changed. Sample files are temporary.", style="Hint.TLabel").pack(
+            side="left", padx=8)
+        self.t_bar = ttk.Progressbar(f, maximum=100)
+        self.t_bar.pack(fill="x", pady=4)
+        self.t_lbl = ttk.Label(f, text="")
+        self.t_lbl.pack(anchor="w")
+        self.t_res = ttk.Label(f, text="", wraplength=900, justify="left", font=("Segoe UI", 10))
+        self.t_res.pack(anchor="w", pady=8)
+
+    def browse_sample(self):
+        fn = filedialog.askopenfilename(filetypes=[("Video", "*.mp4 *.mkv *.flv *.ts *.mov *.m4v *.avi"),
+                                                   ("All", "*.*")])
+        if fn:
+            self.t_file.set(fn)
+
+    def drop_sample(self, paths):
+        vids = [Path(x) for x in paths if Path(x).is_file() and Path(x).suffix.lower() in VIDEO_EXT]
+        if vids:
+            self.t_file.set(str(vids[0]))
+        else:
+            messagebox.showinfo("Sample Test", "Drop a video file here.")
+
+    def open_sample_folder(self):
+        try:
+            if self.t_folder and hasattr(os, "startfile"):
+                os.startfile(str(self.t_folder))
+            elif self.t_folder:
+                messagebox.showinfo("Sample files", str(self.t_folder))
+        except Exception as ex:
+            messagebox.showwarning("Sample files", str(ex))
+
+    def start_sample(self):
+        if self.busy:
+            return messagebox.showinfo("Busy", "Another job is running. Wait for it to finish or stop it.")
+        video = Path(self.t_file.get().strip().strip('"'))
+        if not video.is_file():
+            return messagebox.showwarning("Sample Test", "Pick a video file first.")
+        try:
+            minutes = max(1, min(10, int(self.t_min.get())))
+            cfg = self.sub_job_cfg()
+        except Exception:
+            return messagebox.showwarning("Sample Test", "Minutes per spot must be a whole number.")
+        job = dict(video=video, minutes=minutes, spots=1 if self.t_spots.get().startswith("1") else 3, cfg=cfg)
+        self.eng, self.busy = Engine(), True
+        self.t_btn.config(state="disabled")
+        self.t_stop.config(state="normal")
+        self.t_open.config(state="disabled")
+        self.t_bar["value"] = 0
+        self.t_res.config(text="")
+        self.t_lbl.config(text="Starting...")
+        self.worker = threading.Thread(target=self.sample_work, args=(job,), daemon=True)
+        self.worker.start()
+
+    def stop_sample(self):
+        if self.eng:
+            self.eng.stop()
+
+    def sample_work(self, job):
+        P, eng, video, cfg = self.q.put, self.eng, job["video"], job["cfg"]
+        folder = Path(tempfile.gettempdir()) / "VODShrink_samples"
+        try:
+            shutil.rmtree(folder, ignore_errors=True)
+            folder.mkdir(parents=True, exist_ok=True)
+            info = probe(video)
+            d = dur_of(info)
+            n = job["spots"]
+            L = float(min(job["minutes"] * 60, d / (n + 1)))
+            if d < 60:
+                raise RuntimeError("This video is shorter than a minute; just shrink it.")
+            starts = [max(0.0, d / 2 - L / 2)] if n == 1 else [d * 0.08, max(0.0, d / 2 - L / 2), d * 0.92 - L]
+            starts = [min(max(0.0, t), max(0.0, d - L)) for t in starts]
+            aud = audio_opts(info, cfg.get("copy", True))
+            steps, step = len(starts) * 2, 0
+            o_bytes = o_dur = e_bytes = e_dur = e_time = 0.0
+            for i, t0 in enumerate(starts):
+                ref, enc = folder / f"spot{i + 1}_original_copy.mp4", folder / f"spot{i + 1}_shrunk.mp4"
+                P(("tprog", step / steps, f"Spot {i + 1} of {len(starts)} at {fmt(t0)}: copying the original..."))
+                eng.run(["-hide_banner", "-nostdin", "-y", "-ss", f"{t0:.3f}", "-t", f"{L:.3f}", "-i", str(video),
+                         "-map", "0:v:0", "-map", "0:a:0?", "-dn", "-sn", "-c", "copy", "-f", "mp4", str(ref)], L,
+                        lambda f, e, sp, step=step: P(("tprog", (step + f) / steps, "Copying the original part...")))
+                step += 1
+                P(("tprog", step / steps, f"Spot {i + 1} of {len(starts)}: encoding with your settings..."))
+                t1 = time.time()
+                eng.run(["-hide_banner", "-nostdin", "-y", "-ss", f"{t0:.3f}", "-t", f"{L:.3f}", "-i", str(video),
+                         "-map", "0:v:0", "-map", "0:a:0?", "-dn", "-sn", "-map_chapters", "-1",
+                         "-fps_mode", "passthrough"] + video_args(cfg) + aud + ["-f", "mp4", str(enc)], L,
+                        lambda f, e, sp, step=step, i=i: P(("tprog", (step + f) / steps,
+                                                            f"Spot {i + 1} of {len(starts)}: encoding {f * 100:.0f}%  ·  speed {sp}")))
+                e_time += time.time() - t1
+                step += 1
+                ro, re_ = probe(ref), probe(enc)
+                o_bytes += ref.stat().st_size
+                o_dur += dur_of(ro)
+                e_bytes += enc.stat().st_size
+                e_dur += dur_of(re_)
+            if not (o_bytes and o_dur and e_dur):
+                raise RuntimeError("couldn't measure the samples")
+            ratio = (e_bytes / e_dur) / (o_bytes / o_dur)
+            src_size = video.stat().st_size
+            proj_size = src_size * ratio
+            proj_time = e_time / e_dur * d
+            speedx = e_dur / e_time if e_time else 0
+            txt = (f"Sample result: {len(starts)} spot(s), {fmt(e_dur)} of video encoded in {fmt(e_time)} ({speedx:.1f}x speed).\n"
+                   f"Bitrate: {o_bytes * 8 / o_dur / 1000:,.0f} kb/s → {e_bytes * 8 / e_dur / 1000:,.0f} kb/s "
+                   f"(about {100 - ratio * 100:.0f}% smaller).\n"
+                   f"Whole file: {gb(src_size)} → about {gb(proj_size)}. Encoding would take about {fmt(proj_time)} "
+                   f"(Deep verify adds roughly 25-30% more).\n"
+                   f"This is an estimate: busy or fast-moving parts of the video can shrink less than your samples. "
+                   f"Use 'Open sample files' to compare the original copy and the shrunk version of each spot in your player.")
+            P(("tdone", txt, True, str(folder)))
+        except InterruptedError:
+            P(("tdone", "Stopped.", False, str(folder) if folder.exists() else None))
+        except Exception as ex:
+            P(("tdone", f"Sample test failed: {str(ex)[:250]}", False, None))
 
     # ---------- subtitles tab ----------
     def build_subs(self, p):
@@ -1849,10 +2292,27 @@ class App(tk.Tk):
                 elif k == "prog":
                     _, name, f, eta, sp, ov, iid = ev
                     self.cur_bar["value"] = f * 100
-                    self.cur_lbl.config(text=f"{name}  ·  {f * 100:.1f}%  ·  ETA {fmt(eta)}  ·  speed {sp}")
+                    self.cur_lbl.config(text=f"{name}  ·  {f * 100:.1f}%  ·  ETA {fmt(eta)}  ·  speed {sp}"
+                                             + self.est_text)
                     self.all_bar["value"] = ov * 100
-                    self.all_lbl.config(text=f"Overall: {ov * 100:.1f}%")
+                    self.all_lbl.config(text=f"Overall: {ov * 100:.1f}%" + self.est_all)
                     self.tree.set(iid, "status", f"Encoding {f * 100:.0f}%")
+                elif k == "est":
+                    _, proj, free, queue_out, low = ev
+                    self.est_text = f"  ·  projected size ~{gb(proj)}" + ("  ·  ⚠ LOW DISK SPACE" if low else "")
+                    self.est_all = f"  ·  queue output ~{gb(queue_out)}  ·  {gb(free)} free"
+                elif k == "tprog":
+                    self.t_bar["value"] = ev[1] * 100
+                    self.t_lbl.config(text=ev[2])
+                elif k == "tdone":
+                    self.busy = False
+                    self.t_btn.config(state="normal")
+                    self.t_stop.config(state="disabled")
+                    self.t_folder = ev[3]
+                    self.t_open.config(state="normal" if ev[3] else "disabled")
+                    self.t_lbl.config(text="Finished" if ev[2] else "Stopped")
+                    self.t_res.config(text=ev[1])
+                    self.say("Sample test: " + ev[1].splitlines()[0][:150])
                 elif k == "vprog":
                     _, name, f, eta, sp, iid = ev
                     self.cur_bar["value"] = f * 100
@@ -1860,6 +2320,7 @@ class App(tk.Tk):
                                              f"{f * 100:.1f}%  ·  ETA {fmt(eta)}  ·  speed {sp}")
                     self.tree.set(iid, "status", f"Deep verify {f * 100:.0f}%")
                 elif k == "finish":
+                    self.est_text = self.est_all = ""
                     self.busy = False
                     self.go.config(state="normal")
                     self.stop.config(state="disabled")

@@ -25,11 +25,15 @@ hundreds of files, showing progress, checking each result, and never touching yo
 - Nine encoders: x265, SVT-AV1, x264, NVENC (HEVC/AV1), AMD AMF (HEVC/AV1) and Intel QSV (HEVC/AV1). The app test-encodes each at startup and only shows the ones that work on your PC.
 - Built to avoid desync and glitches: frame timestamps passed through, audio copied untouched, first video and audio stream only.
 - Keeps chapter markers (such as Twitch game-change markers).
+- **Sample Test, live size estimate, and optional Chunked mode** for long VODs.
 - Safe-file pipeline: writes `.part`, verifies (length and frame-count check, optional full-decode "Deep verify"), then renames. Finished encodes are never deleted automatically; doubtful ones are kept as `_CHECK-ME` with a log.
 - Optional **Delete original**, only after verification passes, with known-harmless ffmpeg notes not blocking it, so long unattended queues free space.
 - Skip-existing so queues can be stopped and resumed; shut down the PC when finished; per-file and overall progress with ETA and speed.
 
 **Extra features**
+- **Sample Test tab:** encode a few minutes from one or three spots of a VOD with your current settings and see the projected final size and total time before committing to a long run.
+- **Live size estimate:** while encoding, the window shows the projected size of the current file and of the whole queue, and warns if the output drive looks too full.
+- **Chunked mode (optional):** encode a long VOD in pieces, several at a time. It is resumable, a bad piece is redone alone, and the audio is never cut (see below).
 - **Lossless Cut / Split:** cut or split with no re-encoding, with a frame-by-frame preview player, keyframe jump and snap, keyboard control.
 - **Subtitles:** merge subtitle tracks with no re-encoding (MP4 or MKV), or burn them in as hard subs with style controls and a preview frame. Accepts many formats (SRT, ASS/SSA, WebVTT, MicroDVD, SAMI, SubViewer and more).
 - **Dark and light mode**, remembered between runs.
@@ -175,6 +179,7 @@ The AMD AMF and Intel QSV numbers in particular are untested estimates.
 | Deep verify (full decode) | Off | Decodes the whole new file looking for corruption. Thorough but slow (roughly an hour on a 15-hour VOD, estimated from one real run). |
 | Skip files that already have an output | On | Lets you stop and resume a queue. |
 | Delete original after verified and smaller | Off | Deletes the source only after all checks pass, the new file is smaller, **and** verification found nothing unfamiliar. Known-harmless notes (timestamp or chapter-reference messages) do not block it, so unattended queues free space. Asks you to confirm first. |
+| Chunked (faster, resumable) | Off | Encodes long videos in pieces (default 60 minutes each, 2 at a time) and joins them. See "Chunked mode" below. HEVC and H.264 encoders only. |
 | Shut down PC when finished | Off | Starts a 60-second countdown. Type `shutdown /a` in a command prompt to cancel. |
 
 **Output location**
@@ -185,10 +190,21 @@ The AMD AMF and Intel QSV numbers in particular are untested estimates.
   second encoder would see "output exists" and skip.
 
 ### Progress display
+- While a file encodes, the status line also shows the **projected size** of that file, and the overall line shows the projected size of the whole queue and the free space on the output drive. If the file is likely not to fit, it shows a warning and logs it (the run is not stopped for you).
 - The top bar is the **current file** (percent, ETA and speed such as `0.6x`).
 - The bottom bar is **overall progress**, weighted by video length.
 - Each row shows its own status. The log at the bottom records results and any warnings.
 - During Deep verify the top bar switches to **DEEP VERIFY** with its own percent and ETA.
+
+### Chunked mode (optional, off by default)
+For long VODs you can tick **Chunked**. The video is split by time into pieces (**piece min**, default 60), several pieces are encoded **at once** (default 2), and the pieces are joined at the end.
+
+- **Faster on powerful PCs:** more of the CPU stays busy. Results vary, so test it with the Sample Test first.
+- **Resumable:** finished pieces are kept in a `name.mp4.chunks` folder next to the output. If you stop the queue or the PC shuts down, start the queue again and it continues from the finished pieces. Changing the source, the encoder, the quality or the speed starts the pieces over.
+- **A bad piece is redone alone.** Each piece is checked as soon as it finishes: its frame count must match the source exactly, its timestamps must line up, and with Deep verify on it is fully decoded. A failed piece is retried (up to 3 times) while the others carry on.
+- **Audio is never cut.** Only the video is split. The original audio, chapters and info tags are taken from the original file in one piece when the pieces are joined, so there are no audio joins to glitch or drift.
+- **A final timing audit** compares the time of every frame in the finished file with the original and fails the file (kept as `_CHECK-ME`) if any differs by more than 2 ms, or the frame count differs.
+- **Costs:** the pieces take disk space until the join finishes (peak is roughly twice the final size), and every piece starts with a fresh keyframe, so the file can be very slightly larger. Only HEVC and H.264 encoders are supported (not AV1). Videos shorter than one and a half pieces are encoded normally.
 
 ### How a file is processed (and why it is safe)
 1. The new file is written as `name.mp4.part`. A `.part` file means "still being worked on".
@@ -214,6 +230,17 @@ long files.
 - **Stop** and the window's **X** both ask for confirmation while work is running.
 - Stopping discards only the unfinished file. Finished files are always kept, and finished queue items are skipped
   next time, so you can resume.
+
+---
+
+## The Sample Test tab
+Before a long run, try your settings on a few minutes of the real VOD.
+1. Pick a video (or drop it on the tab).
+2. Choose minutes per spot (1-10) and **1 spot (middle)** or **3 spots (near start, middle, near end)**.
+3. Press **Run sample test**. It uses the encoder, quality, speed and 10-bit settings from the Shrink Queue tab.
+4. You get the bitrate before and after, the percent saved, the projected size of the whole file, and the projected encode time (Deep verify adds roughly 25-30% more).
+
+The result is an estimate: busy parts of a video can shrink less than your samples. **Open sample files** shows a copy of each original spot and its shrunk version so you can compare them in your player. The sample files are temporary and are replaced by the next test. Your video is never changed.
 
 ---
 
@@ -302,6 +329,7 @@ This is honest bookkeeping of what was and was not verified when this was writte
   command-line script, and the app logic using a stand-in for the window.
 - **Confirmed on a real PC by the user:** the window, dark mode, drag and drop, encoder detection, and AMD AMF
   appearing as available on one AMD system.
+- **Chunked mode and Sample Test:** tested with real ffmpeg on short synthetic clips (x264 and x265, including resume, a piece failing once, a piece failing permanently, chapters kept or dropped). Not yet tested on a real multi-hour VOD, with GPU encoders, or with a non-MP4 source. Try it on one real VOD with the original kept before relying on it.
 - **Subtitles tab:** merge and burn-in were run with real ffmpeg on short test clips in the formats listed above. The tab's window layout, picture-based subtitles, and use on very long VODs have not been tested.
 - **Not verified on real hardware:** NVENC and Intel QSV encodes, the *quality* of AMD AMF output, the frame
   preview player on large screens, and the `build_exe.bat` script in every environment.
@@ -368,6 +396,7 @@ Side-by-side screenshots in high motion and busy menus looked identical, audio s
 ## Changelog summary
 Full details are in `docs/CHANGELOG.md`.
 
+- **v0.9:** Live size estimate with a low-disk warning, Sample Test tab, optional Chunked mode (resumable, parallel, per-piece checks, final timing audit).
 - **v0.8:** Verify now also compares video frame counts between the original and the new file (a few frames off keeps the original; more flags the file). README clarified: faster speeds are not always larger, and real results for the Fast speed.
 - **v0.7:** Subtitles tab (merge with no re-encoding, or burn in; many formats). Delete original no longer blocked by known-harmless warnings.
 - **v0.6:** Keep chapters toggle (on by default).

@@ -2,9 +2,41 @@
 
 All notable changes to VOD Shrink, newest first.
 
-**About the version numbers:** the program itself has no version number built in. The labels below (v0.1 to v0.8)
+**About the version numbers:** the program itself has no version number built in. The labels below (v0.1 to v0.9)
 were added afterwards, only to make this history easier to read, and they follow the order the features were built.
 Exact dates were not recorded.
+
+---
+
+## v0.9: Size estimate, Sample Test, Chunked mode
+
+### Added
+- **Live size estimate.** While encoding, the status line shows the projected size of the file (bytes written so far
+  divided by progress) and the overall line shows the projected output of the whole queue and the free space on the
+  output drive. A warning is shown and logged if the file looks too big for the free space. Checked on a finished run:
+  projected size matched the final size to the displayed precision.
+- **Sample Test tab.** Encodes 1 or 3 spots (1-10 minutes each) of a VOD with the current Shrink settings, then shows the
+  bitrate before and after, projected final size and projected encode time. Sample files are kept in a temporary folder
+  for visual comparison.
+- **Chunked mode (optional, off by default).** Splits the video by time into pieces, encodes several at once, keeps
+  finished pieces so a stopped run resumes, checks every piece (exact frame count, timestamps, optional full decode),
+  retries a bad piece up to 3 times while the others continue, joins the pieces, takes the audio, tags and chapters from
+  the original in one piece, and audits the time of every frame against the source. HEVC and H.264 encoders only.
+
+### Changed
+- The verify toggle's label now says "length + frame count" to match what it does (since v0.8).
+
+### Tested
+- Real ffmpeg runs on short synthetic clips: chunked encode with Deep verify (frame count, audio packet count and tags
+  identical to the source, largest frame-time difference 0.00 ms), stop and resume, a piece failing once, a piece failing
+  permanently, x264 and x265 with chapters on and off, sample test with 1 and 3 spots, size estimate including the low-disk
+  warning. All earlier tests re-run.
+- **Not yet tested:** a real multi-hour VOD, GPU encoders, sources that are not MP4, or the window layout of the new controls.
+
+### Found while testing
+- A first chunking method seeked into each piece and silently lost one frame at every seam. The new per-piece frame-count
+  check caught it immediately, and the method was replaced by one that keeps original timestamps and trims by time. This
+  is exactly the kind of fault the check exists for.
 
 ---
 
