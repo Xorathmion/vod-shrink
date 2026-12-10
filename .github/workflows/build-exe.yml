@@ -1,7 +1,7 @@
 name: Build Windows exe
 
 # Builds the small VODShrink-no-ffmpeg.exe (ffmpeg is NOT inside it) on a Windows machine.
-# - Push a tag like v0.8: builds, creates the release, attaches the exe, the Python script and build_exe.bat (notes come from docs/RELEASE_NOTES.md).
+# - Push a tag like v0.8: builds, creates the release, attaches the exe, the Python script, compare_frames.py and build_exe.bat (notes come from docs/RELEASE_NOTES.md).
 # - Or run by hand (Actions tab -> Run workflow). Type an existing release tag (for example v0.7)
 #   to attach the files to that release; leave it empty to just get the exe as a download on the run.
 on:
@@ -50,7 +50,7 @@ jobs:
         run: |
           $name = "VODShrink-$env:TAG-windows-x64"
           New-Item -ItemType Directory -Force -Path $name | Out-Null
-          Copy-Item dist/VODShrink-no-ffmpeg.exe, vodshrink_gui.py, build_exe.bat, README.md, LICENSE -Destination $name
+          Copy-Item dist/VODShrink-no-ffmpeg.exe, vodshrink_gui.py, compare_frames.py, build_exe.bat, README.md, LICENSE -Destination $name
           if (Test-Path pkg/VODShrink-with-ffmpeg.exe) { Copy-Item pkg/VODShrink-with-ffmpeg.exe -Destination $name }
           Compress-Archive -Path $name -DestinationPath "$name.zip" -Force
           "ZIP=$name.zip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
@@ -62,4 +62,4 @@ jobs:
         run: |
           if [ -z "$TAG" ]; then echo "No release tag given; exe is available as a run artifact."; exit 0; fi
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "VOD Shrink $TAG" --notes-file docs/RELEASE_NOTES.md
-          gh release upload "$TAG" dist/VODShrink-no-ffmpeg.exe vodshrink_gui.py build_exe.bat "$ZIP" --clobber
+          gh release upload "$TAG" dist/VODShrink-no-ffmpeg.exe vodshrink_gui.py compare_frames.py build_exe.bat "$ZIP" --clobber
