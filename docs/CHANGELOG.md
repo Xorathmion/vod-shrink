@@ -2,11 +2,49 @@
 
 All notable changes to VOD Shrink, newest first.
 
-**About the version numbers:** the program itself has no version number built in. The labels below (v0.1 to v0.9)
-were added afterwards, only to make this history easier to read, and they follow the order the features were built.
-Exact dates were not recorded.
+**About the version numbers:** the labels v0.1 to v0.9 were added afterwards, only to make this history easier to
+read, and they follow the order the features were built. From v0.10 the program writes its version number at the top
+of the logs it saves. Exact dates were not recorded.
 
 ---
+
+## v0.10: Timestamped logs, frame locator, resizable log
+
+### Added
+- **Every ffmpeg message now gets a video time.** During the encode and during Deep verify the program records the
+  position in the video (hh:mm:ss, as a player shows it) at which each message appeared, so a problem in a 24-hour
+  VOD can be found without scrolling blind. Deep verify now keeps every repeat of a message separately (before, ffmpeg
+  collapsed them into "Last message repeated N times") and asks ffmpeg for progress ten times a second when it can,
+  which narrows each time to a few seconds.
+- **Frame locator.** When the original and the new file have different frame counts, the program reads both files'
+  frame times once more, lines the frames up and writes the exact time of every frame that has no partner. Each
+  place is labelled `timestamp collision` (the original has two frames at the same instant, nothing visible is lost),
+  `removed` (a real frame is missing; the picture holds for the time shown) or `before time zero` (hidden pre-roll).
+  Extra frames in the new file are listed too.
+- **`name.mp4.verify.log` is now a full report**, written whenever Verify or Deep verify is on: version, source and
+  output, settings, frame counts, the result, any notes, a per-hour count of messages, and every message with its video
+  time and a tag (`damage?` matches a real-error pattern, `note` is a known harmless note, `other` is unfamiliar),
+  plus the frame locator report. Long lists are capped (the cap is stated in the log).
+- **Resizable log.** A drag bar between the file list and the log lets the log be made taller with the mouse; the file
+  list gives up the space first and the settings and buttons never get hidden.
+- **Save log...** button next to Start Queue. It stays greyed out while a queue is running and turns on when it
+  finishes. It saves the whole log window as a text file.
+- **File length appears as soon as a file is added** to the queue (read in the background), not only when the queue starts.
+
+### Changed
+- **What ffmpeg says while reading the original is no longer thrown away.** Until now only the messages from Deep
+  verify were kept. Messages printed during the encode (for example decode errors in the original file) are now
+  recorded with their times. If any look like real decode damage, or are unfamiliar, "Delete original" keeps the
+  original, and the status line says so.
+- A small frame-count difference (10 frames or fewer, which keeps both files) is now also written into the verify log.
+
+### Tested
+- Locator on constructed frame-time lists (removed runs, timestamp collisions, extra frames, a constant start offset,
+  hidden pre-roll, missing tail, hopeless drift, variable frame rate), and in full queue runs with real ffmpeg: a
+  damaged source (the encode step lost 3 of 100 frames and ffmpeg's decode messages are now in the log with times),
+  a simulated frame loss located at the right time, and a clean run.
+- Not tested: how the drag bar and the new button look and feel in the real window (the test setup has no screen).
+  Chunked mode is unchanged from v0.9 and still not tested on a real multi-hour VOD.
 
 ## v0.9: Size estimate, Sample Test, Chunked mode
 

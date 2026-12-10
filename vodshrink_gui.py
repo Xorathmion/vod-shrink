@@ -173,6 +173,207 @@ def check_name(dst):
     return dst.with_name(dst.stem + CHECK_SUFFIX + dst.suffix)
 
 
+# ---------- timestamped logs ----------
+APP_VERSION = "0.10"
+_STATS = {}
+
+
+def supports_stats_period():
+    """True when this ffmpeg can report progress more often than every half second (finer error timestamps)."""
+    if "v" not in _STATS:
+        try:
+            r = subprocess.run([FFMPEG, "-hide_banner", "-h", "full"], capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", creationflags=NOWIN, timeout=30)
+            _STATS["v"] = "-stats_period" in r.stdout
+        except Exception:
+            _STATS["v"] = False
+    return _STATS["v"]
+
+
+def tstr(t):
+    return ("-" if t < 0 else "") + fmt_ms(abs(t))[:-4]
+
+
+def tstr_ms(t):
+    return ("-" if t < 0 else "") + fmt_ms(abs(t))
+
+
+def msg_kind(line):
+    low = line.lower()
+    if any(p in low for p in FATAL_PATTERNS):
+        return "damage?"
+    if any(p in low for p in HARMLESS_PATTERNS):
+        return "note"
+    return "other"
+
+
+def _match(S, O, off, tol, cap):
+    i = j = 0
+    nS, nO = len(S), len(O)
+    miss, extra = [], []
+    while i < nS and j < nO:
+        d = O[j] - (S[i] + off)
+        if d > tol:
+            miss.append(i)
+            i += 1
+        elif d < -tol:
+            extra.append(j)
+            j += 1
+        else:
+            i += 1
+            j += 1
+        if len(miss) + len(extra) > cap:
+            return miss, extra, True
+    miss.extend(range(i, nS))
+    extra.extend(range(j, nO))
+    return miss, extra, len(miss) + len(extra) > cap
+
+
+def _runs(idx):
+    runs = []
+    for k in idx:
+        if runs and k == runs[-1][1] + 1:
+            runs[-1][1] = k
+        else:
+            runs.append([k, k])
+    return runs
+
+
+def locate_frame_differences(S, O, limit=300):
+    """Line up the source's frame times (S) with the output's (O). -> (one-line summary, report lines).
+    Every source frame with no partner in the output is reported with its time in the video."""
+    nS, nO = len(S), len(O)
+    if not nS or not nO:
+        return "couldn't compare the frame times", []
+    gaps = sorted(S[k + 1] - S[k] for k in range(0, nS - 1, max(1, nS // 20000)) if S[k + 1] > S[k])
+    med = gaps[len(gaps) // 2] if gaps else 1 / 60
+    tol = min(0.004, med * 0.25)
+    cap = max(2000, nS // 100)
+    best = None
+    cands = [O[0] - S[0], O[0] - S[1] if nS > 1 else None, O[1] - S[0] if nO > 1 else None]
+    if S[0] < 0 and cands[1] is not None:            # frames before time zero are hidden pre-roll: line up without them
+        cands[0], cands[1] = cands[1], cands[0]
+    for off in dict.fromkeys(cands):
+        if off is None:
+            continue
+        miss, extra, aborted = _match(S, O, off, tol, cap)
+        if best is None or len(miss) + len(extra) < len(best[0]) + len(best[1]):
+            best = (miss, extra, off)
+        if not aborted:
+            break
+    miss, extra, off = best
+    if len(miss) + len(extra) > cap:
+        return (f"couldn't line the two files up frame by frame (source {nS:,} frames, output {nO:,}); "
+                f"the timing differs too much to list"), []
+    if not miss and not extra:
+        return "every source frame has a partner in the output", []
+    med_ms = med * 1000
+    rep = ["", "== Frame differences (source vs output) ==",
+           f"Source {nS:,} frames, output {nO:,} frames ({nO - nS:+,}). Typical frame spacing {med_ms:.1f} ms.",
+           "'timestamp collision' = the original itself has two frames at the same instant, so one is not shown; "
+           "nothing visible is lost.",
+           "'removed' = a real frame is missing: the picture holds for the time shown instead of the typical spacing.",
+           "Open the original and the new file at the same position to judge it.", ""]
+    n_coll = n_rem = n_pre = 0
+    worst, worst_t = 0.0, 0.0
+    rows, hours = [], {}
+    for a, b in _runs(miss):
+        n = b - a + 1
+        t = S[a]
+        coll = all((k > 0 and S[k] - S[k - 1] < 0.002) or (k + 1 < nS and S[k + 1] - S[k] < 0.002)
+                   for k in range(a, b + 1))
+        if t < 0:
+            n_pre += n
+            kind = "before time zero (hidden pre-roll, never shown)"
+        elif coll:
+            n_coll += n
+            kind = "timestamp collision"
+        else:
+            n_rem += n
+            hold = ((S[b + 1] if b + 1 < nS else S[b]) - (S[a - 1] if a > 0 else S[a])) * 1000
+            kind = f"removed, picture holds {hold:.0f} ms"
+            hours[int(t // 3600)] = hours.get(int(t // 3600), 0) + 1
+            if hold > worst:
+                worst, worst_t = hold, t
+        rows.append(f"{tstr_ms(t)}  {n} frame(s) missing: {kind}")
+    if rows:
+        rep.append(f"Source frames with no partner in the output ({len(rows):,} place(s)):")
+        rep += ["  " + r for r in rows[:limit]]
+        if len(rows) > limit:
+            rep.append(f"  ... and {len(rows) - limit:,} more place(s)")
+    if hours:
+        rep.append("'removed' places per hour of video: " + ", ".join(f"hour {h}: {n}" for h, n in sorted(hours.items())))
+    erows = [f"{tstr_ms(O[a] - off)}  {b - a + 1} extra frame(s) in the output" for a, b in _runs(extra)]
+    if erows:
+        rep += ["", f"Output frames with no partner in the source ({len(erows):,} place(s)):"] + \
+               ["  " + r for r in erows[:limit]]
+        if len(erows) > limit:
+            rep.append(f"  ... and {len(erows) - limit:,} more place(s)")
+    parts = [f"{len(miss):,} source frame(s) missing in {len(_runs(miss)):,} place(s)"] if miss else []
+    if miss:
+        detail = []
+        if n_coll:
+            detail.append(f"{n_coll:,} timestamp collision(s), no visible loss")
+        if n_rem:
+            detail.append(f"{n_rem:,} removed (longest hold {worst:.0f} ms at {tstr(worst_t)})")
+        if n_pre:
+            detail.append(f"{n_pre:,} before time zero")
+        parts[0] += " (" + "; ".join(detail) + ")"
+        parts[0] += f", first at {tstr(S[miss[0]])}"
+    if extra:
+        parts.append(f"{len(extra):,} extra frame(s) in the output")
+    return "; ".join(parts), rep
+
+
+def write_verify_log(path, head, enc, vfy, frame_lines, problems, notes=()):
+    """enc / vfy: (events, overflow) or None. Events are [t_before, t_after, text] with video seconds."""
+    L = [f"VOD Shrink {APP_VERSION} verify log, written {time.strftime('%Y-%m-%d %H:%M:%S')}",
+         "Times are positions in the video, the same as a player shows them.", ""]
+    L += [f"{k}: {v}" for k, v in head]
+    L += ["", "RESULT: " + ("; ".join(problems) if problems else "no problems found")]
+    if notes:
+        L += ["NOTES: " + n for n in notes]
+    L.append("")
+    n_total = 0
+    for title, data, none_text in (
+            ("Messages while encoding (read the original, wrote the new file)", enc,
+             "Not recorded (chunked mode encodes in separate pieces)."),
+            ("Messages during deep verify (full decode of the new file)", vfy, "Deep verify was off.")):
+        L.append("== " + title + " ==")
+        if data is None:
+            L += [none_text, ""]
+            continue
+        ev, over = data
+        total = len(ev) + over
+        n_total += total
+        if not total:
+            L += ["No messages.", ""]
+            continue
+        kinds = {}
+        for e in ev:
+            k = msg_kind(e[2])
+            kinds[k] = kinds.get(k, 0) + 1
+        L.append(f"{total:,} message(s): " + ", ".join(f"{n:,} {k}" for k, n in sorted(kinds.items())) +
+                 ("  (damage? = matches a real-error pattern; note = known harmless timing/chapter note; "
+                  "other = unfamiliar)"))
+        if len(ev) > 20:
+            hours = {}
+            for e in ev:
+                hours[int(max(0, e[0]) // 3600)] = hours.get(int(max(0, e[0]) // 3600), 0) + 1
+            L.append("per hour of video: " + ", ".join(f"hour {h}: {n}" for h, n in sorted(hours.items())))
+        for e in ev[:3000]:
+            span = tstr(e[0]) if e[1] is None or e[1] - e[0] < 2 else f"{tstr(e[0])} - {tstr(e[1])}"
+            L.append(f"{span:<19} [{msg_kind(e[2])}] {e[2]}")
+        rest = total - min(len(ev), 3000)
+        if rest > 0:
+            L.append(f"... {rest:,} more message(s) not listed")
+        L.append("")
+    if frame_lines:
+        L += frame_lines
+    Path(path).write_text("\n".join(L) + "\n", encoding="utf-8")
+    return n_total
+
+
 # ---------- subtitles ----------
 # ffmpeg itself decides what a file is: we ask it, then accept what it reports. Text-based formats can be merged
 # into MP4 (converted to mov_text) or MKV; picture-based formats (PGS, VobSub) can only go into MKV, as-is.
@@ -549,17 +750,27 @@ PROGRESS_KEYS = {"frame", "fps", "bitrate", "total_size", "out_time_us", "out_ti
 
 class Engine:
     """Runs ffmpeg with progress callbacks; supports cancel."""
+    ERR_CAP, EVENT_CAP = 200000, 20000
+
     def __init__(self):
         self.cancel = False
         self.proc = None
         self.errs = []
+        self.events, self.ev_over = [], 0        # [video time before, video time after, message]
 
-    def run(self, cmd, total, on_prog, cwd=None):
+    def run(self, cmd, total, on_prog, cwd=None, loglevel="error", fine=False):
+        """loglevel 'repeat+error' keeps every repeat of a message (so each gets its own time); fine=True asks
+        ffmpeg for progress several times a second, which narrows down when each message happened."""
+        tail = ["-progress", "pipe:1", "-nostats", "-v", loglevel]
+        if fine and supports_stats_period():
+            tail += ["-stats_period", "0.1"]
         self.proc = subprocess.Popen(
-            [FFMPEG] + cmd + ["-progress", "pipe:1", "-nostats", "-v", "error"],
+            [FFMPEG] + cmd + tail,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
             encoding="utf-8", errors="replace", creationflags=NOWIN, cwd=cwd)
         start, speed, errs = time.time(), "", []
+        self.events, self.ev_over = [], 0
+        cur, pend = 0.0, []
         for line in self.proc.stdout:
             line = line.strip()
             if line.startswith("out_time_us="):
@@ -567,6 +778,10 @@ class Engine:
                     sec = int(line.split("=")[1]) / 1e6
                 except ValueError:
                     continue
+                cur = sec
+                for ev in pend:
+                    ev[1] = sec
+                pend = []
                 frac = min(1.0, sec / total) if total else 0
                 el = time.time() - start
                 on_prog(frac, el / frac * (1 - frac) if frac > 0.002 else 0, speed)
@@ -574,7 +789,14 @@ class Engine:
                 speed = line.split("=")[1]
             elif line and not line.startswith(("Svt[info]", "Svt[warn]")) \
                     and line.split("=")[0] not in PROGRESS_KEYS:
-                errs.append(line)
+                if len(errs) < self.ERR_CAP:
+                    errs.append(line)
+                if len(self.events) < self.EVENT_CAP:
+                    ev = [cur, None, line]
+                    self.events.append(ev)
+                    pend.append(ev)
+                else:
+                    self.ev_over += 1
         self.proc.wait()
         self.errs = errs
         if self.cancel:
@@ -829,6 +1051,7 @@ class App(tk.Tk):
         self.minsize(900, 700)
         self.q = queue.Queue()
         self.jobs = {}          # tree iid -> dict(src, base)
+        self.len_pool = None    # background workers that read each file's length when it is added
         self.eng = None
         self.busy = False
         # preview player state
@@ -916,6 +1139,8 @@ class App(tk.Tk):
             st.map("Treeview.Heading", background=[("active", c["hover"])])
             st.configure("TLabelframe", background=c["bg"], bordercolor=c["border"])
             st.configure("TLabelframe.Label", background=c["bg"], foreground=c["fg"])
+            st.configure("Vertical.TScrollbar", background=c["btn"], troughcolor=c["trough"],
+                         bordercolor=c["border"], arrowcolor=c["fg"])
             st.configure("TProgressbar", background=c["bar"], troughcolor=c["trough"], bordercolor=c["border"],
                          lightcolor=c["bar"], darkcolor=c["bar"])
             st.configure("TScale", background=c["btn"], troughcolor=c["trough"])
@@ -926,6 +1151,7 @@ class App(tk.Tk):
         # plain-Tk widgets and popups don't follow ttk styles
         self.configure(bg=c["bg"] if dark else self.base_bg)
         self.log.config(bg=c["log_bg"], fg=c["log_fg"], insertbackground=c["log_fg"])
+        self.pane.config(bg=c["border"] if dark else self.base_bg)
         self.canvas.config(highlightbackground=c["border"])
         lb_bg, lb_fg, lb_sel = (c["field"], c["fg"], c["sel"]) if dark else ("white", "black", "#0078d7")
         for opt, val in (("background", lb_bg), ("foreground", lb_fg), ("selectBackground", lb_sel),
@@ -1007,9 +1233,15 @@ class App(tk.Tk):
         ttk.Label(self, text="Tip: originals are never touched unless 'Delete original' is ticked, "
                   "and only after the new file is verified.").pack(pady=(0, 6))
 
-    def build_shrink(self, p):
+    def build_shrink(self, host):
+        # everything above the log sits in the top pane; the bar between the panes can be dragged with the mouse
+        self.pane = tk.PanedWindow(host, orient="vertical", sashwidth=9, sashrelief="raised", bd=0,
+                                   opaqueresize=True)
+        self.pane.pack(fill="both", expand=True)
+        p = ttk.Frame(self.pane)
+        self.pane.add(p, stretch="always", minsize=430)
         bar = ttk.Frame(p)
-        bar.pack(fill="x", pady=6)
+        bar.pack(side="top", fill="x", pady=6)
         self.sub = tk.BooleanVar(value=True)
         for txt, cmd in (("+ Add VOD files", self.add_files), ("+ Add folder", self.add_folder),
                          ("Remove selected", self.remove_sel), ("Clear all", self.clear)):
@@ -1025,10 +1257,8 @@ class App(tk.Tk):
             self.tree.heading(c, text=t)
             self.tree.column(c, width=w, anchor="center")
         self.tree.column("#0", width=480)
-        self.tree.pack(fill="both", expand=True, pady=4)
 
         opt = ttk.LabelFrame(p, text=" Settings ")
-        opt.pack(fill="x", pady=6)
         self.enc = tk.StringVar(value=list(PRESETS)[0])
         self.lvl = tk.StringVar(value=LEVELS[1])
         self.q_val = tk.IntVar(value=23)
@@ -1095,21 +1325,49 @@ class App(tk.Tk):
         self.enc_note.grid(row=7, column=0, columnspan=6, sticky="w", padx=8, pady=(0, 4))
 
         self.cur_lbl = ttk.Label(p, text="Idle")
-        self.cur_lbl.pack(anchor="w")
         self.cur_bar = ttk.Progressbar(p, maximum=100)
-        self.cur_bar.pack(fill="x", pady=2)
         self.all_lbl = ttk.Label(p, text="Overall: 0%")
-        self.all_lbl.pack(anchor="w")
         self.all_bar = ttk.Progressbar(p, maximum=100)
-        self.all_bar.pack(fill="x", pady=2)
         b = ttk.Frame(p)
-        b.pack(fill="x", pady=6)
         self.go = ttk.Button(b, text="▶ START QUEUE", command=self.start_queue)
         self.go.pack(side="left", padx=3)
         self.stop = ttk.Button(b, text="■ Stop", command=self.stop_all, state="disabled")
         self.stop.pack(side="left", padx=3)
-        self.log = tk.Text(p, height=6, state="disabled", wrap="word")
-        self.log.pack(fill="x")
+        self.save_log_btn = ttk.Button(b, text="Save log…", command=self.save_log, state="disabled")
+        self.save_log_btn.pack(side="left", padx=(18, 3))
+        ttk.Label(b, text="(available when the queue finishes; drag the bar above the log to make it taller)",
+                  style="Hint.TLabel").pack(side="left", padx=6)
+        # pack the bottom parts first (from the bottom up) so that when the top pane gets smaller it is the
+        # file list that shrinks, never the settings or the buttons
+        b.pack(side="bottom", fill="x", pady=6)
+        self.all_bar.pack(side="bottom", fill="x", pady=2)
+        self.all_lbl.pack(side="bottom", anchor="w")
+        self.cur_bar.pack(side="bottom", fill="x", pady=2)
+        self.cur_lbl.pack(side="bottom", anchor="w")
+        opt.pack(side="bottom", fill="x", pady=6)
+        self.tree.pack(side="top", fill="both", expand=True, pady=4)
+
+        logf = ttk.Frame(self.pane)
+        self.pane.add(logf, stretch="never", minsize=60, height=130)
+        sb = ttk.Scrollbar(logf, orient="vertical")
+        self.log = tk.Text(logf, height=6, state="disabled", wrap="word", yscrollcommand=sb.set)
+        sb.config(command=self.log.yview)
+        sb.pack(side="right", fill="y")
+        self.log.pack(side="left", fill="both", expand=True)
+
+    def save_log(self):
+        fn = filedialog.asksaveasfilename(
+            defaultextension=".txt", filetypes=[("Text file", "*.txt"), ("All", "*.*")],
+            initialfile=time.strftime("VODShrink-log-%Y%m%d-%H%M%S.txt"), title="Save the full log")
+        if not fn:
+            return
+        try:
+            body = self.log.get("1.0", "end").rstrip() + "\n"
+            Path(fn).write_text(f"VOD Shrink {APP_VERSION} log, saved {time.strftime('%Y-%m-%d %H:%M:%S')}\n\n"
+                                + body, encoding="utf-8")
+            self.say(f"Log saved to {fn}")
+        except Exception as e:
+            messagebox.showerror("Save log", f"Couldn't save the log: {e}")
 
     def build_cut(self, p):
         self.c_in, self.c_out = tk.StringVar(), tk.StringVar()
@@ -1233,9 +1491,23 @@ class App(tk.Tk):
             if j["src"] == path:
                 return False
         iid = self.tree.insert("", "end", text=path.name,
-                               values=(gb(path.stat().st_size), "-", "Queued"))
+                               values=(gb(path.stat().st_size), "...", "Queued"))
         self.jobs[iid] = {"src": path, "base": base}
+        if self.len_pool is None:
+            self.len_pool = concurrent.futures.ThreadPoolExecutor(max_workers=3)
+        self.len_pool.submit(self.read_length, iid, path)
         return True
+
+    def read_length(self, iid, path):
+        """Runs in the background so the Length column fills in as soon as a file is added."""
+        try:
+            r = subprocess.run([FFPROBE, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0",
+                                str(path)], capture_output=True, text=True, encoding="utf-8", errors="replace",
+                               creationflags=NOWIN, timeout=120)
+            text = fmt(float(r.stdout.strip().split()[0]))
+        except Exception:
+            text = "?"
+        self.q.put(("len", iid, text))
 
     def add_files(self):
         for f in filedialog.askopenfilenames(filetypes=[("Video", "*.mp4 *.mkv *.flv *.ts *.mov *.m4v *.avi"),
@@ -1287,6 +1559,7 @@ class App(tk.Tk):
                 if self.tree.set(i, "status") in ("Queued", "Stopped") or
                 self.tree.set(i, "status").startswith("Failed")]
         self.eng, self.busy = Engine(), True
+        self.save_log_btn.config(state="disabled")
         self.go.config(state="disabled")
         self.stop.config(state="normal")
         self.worker = threading.Thread(target=self.work, args=(todo, cfg), daemon=True)
@@ -1393,6 +1666,15 @@ class App(tk.Tk):
                 else:
                     eng.run(cmd, d, prog)
                 encoded = True            # from here on the output is precious: it is NEVER auto-deleted
+                enc_ev = None if use_chunks else (list(eng.events), eng.ev_over)
+                enc_bad, enc_warn = ([], []) if use_chunks else classify_verify(eng.errs)
+                src_notes = []            # what ffmpeg said while reading the ORIGINAL: its damage, not the new file's
+                if enc_bad:
+                    src_notes.append(f"{len(enc_bad)} decode message(s) while reading the original, "
+                                     f"first: {enc_bad[0][:70]}")
+                if unknown_warnings(enc_warn):
+                    src_notes.append(f"unfamiliar message(s) while encoding: {unknown_warnings(enc_warn)[0][:70]}")
+                vfy_ev, frame_lines, n_src, n_out = None, None, None, None
                 problems, warns, fc_notes = list(chunk_problems), [], []
                 if cfg["verify"]:
                     P(("row", iid, "status", "Verifying..."))
@@ -1404,13 +1686,30 @@ class App(tk.Tk):
                         problems.append(f"couldn't read the new file's length: {e}")
                     P(("row", iid, "status", "Verifying (frame count)..."))
                     try:
-                        bad_fc, note_fc = frame_check(count_video_frames(src), count_video_frames(part))
+                        n_src, n_out = count_video_frames(src), count_video_frames(part)
+                        bad_fc, note_fc = frame_check(n_src, n_out)
                         if bad_fc:
                             problems.append(bad_fc)
                         if note_fc:
                             fc_notes.append(note_fc)
                     except Exception as e:      # can't count: not evidence of damage, so just say so
                         P(("log", f"Frame count check skipped: {str(e)[:100]}"))
+                    if n_src is not None and n_src != n_out:
+                        # the counts differ: find out WHERE, so the person can look at those moments
+                        P(("row", iid, "status", "Locating the differing frames..."))
+                        P(("log", f"Frame count differs ({n_out - n_src:+,}); locating the frames "
+                                  f"(reads both files once more, this can take a while on a long VOD)..."))
+                        try:
+                            summary, rep = locate_frame_differences(video_pts(src, lambda: eng.cancel),
+                                                                    video_pts(part, lambda: eng.cancel))
+                            frame_lines = [f"== Frame count ==", f"Source {n_src:,} frames, output {n_out:,} "
+                                           f"({n_out - n_src:+,}).", "Result: " + summary] + rep + [""]
+                            P(("log", "Frame locator: " + summary))
+                        except InterruptedError:
+                            raise
+                        except Exception as e:
+                            frame_lines = [f"Frame locator couldn't run: {str(e)[:120]}", ""]
+                            P(("log", f"Frame locator couldn't run: {str(e)[:100]}"))
                 if cfg["deep"]:
                     P(("row", iid, "status", "Deep verify 0%"))
                     P(("log", f"Encoding finished. Deep verify started (full decode): {src.name}"))
@@ -1420,7 +1719,8 @@ class App(tk.Tk):
                         def vprog(frac, eta, speed, iid=iid, name=src.name):
                             P(("vprog", name, frac, eta, speed, iid))
                         eng.run(["-hide_banner", "-nostdin", "-i", str(part), "-map", "0:v:0", "-map", "0:a:0?",
-                                 "-f", "null", "-"], vd, vprog)
+                                 "-f", "null", "-"], vd, vprog, loglevel="repeat+error", fine=True)
+                        vfy_ev = (list(eng.events), eng.ev_over)
                         bad, warns = classify_verify(eng.errs)
                         if bad:
                             problems.append(f"{len(bad)} decode error(s), first: {bad[0][:90]}")
@@ -1429,17 +1729,27 @@ class App(tk.Tk):
                     except Exception as e:
                         bad = []
                         problems.append(f"verification couldn't finish: {str(e)[:100]}")
-                    if eng.errs:
-                        try:
-                            log = dst.with_name(dst.name + ".verify.log")
-                            log.write_text("\n".join(eng.errs), encoding="utf-8")
-                            P(("log", f"Verify notes ({len(eng.errs)} line(s)) saved to {log.name}"))
-                        except Exception:
-                            pass
                     if warns:
                         P(("log", "Harmless warning(s), file kept: " + " | ".join(w[:90] for w in warns[:3])))
                     if not problems:
                         P(("log", "Deep verify passed."))
+                if src_notes:
+                    P(("log", "While reading the original: " + " | ".join(src_notes)))
+                if cfg["verify"] or cfg["deep"]:
+                    try:
+                        vlog = dst.with_name(dst.name + ".verify.log")
+                        head = [("Source", str(src)), ("Output", dst.name),
+                                ("Settings", f"{cfg['enc']} · quality {cfg['q']} · speed {SPEEDS[cfg['speed']]} · "
+                                             f"10-bit {'on' if cfg['ten'] else 'off'} · "
+                                             f"{'chunked' if use_chunks else 'single pass'}"),
+                                ("Length", fmt(d))]
+                        if n_src is not None:
+                            head.append(("Video frames", f"source {n_src:,}, output {n_out:,} ({n_out - n_src:+,})"))
+                        n_msg = write_verify_log(vlog, head, enc_ev, vfy_ev, frame_lines, problems, list(src_notes) + list(fc_notes))
+                        P(("log", f"Verify log saved to {vlog.name}" +
+                           (f" ({n_msg:,} message(s) with video times)" if n_msg else "")))
+                    except Exception as e:
+                        P(("log", f"Couldn't write the verify log: {str(e)[:100]}"))
                 old, new = src.stat().st_size, part.stat().st_size
                 if problems:
                     final = check_name(dst)
@@ -1461,7 +1771,9 @@ class App(tk.Tk):
                     msg = f"Done: {gb(old)} → {gb(new)} (-{100 - new / old * 100:.0f}%)"
                     if warns:
                         msg += " · ignored harmless warnings"
-                    odd = unknown_warnings(warns) + fc_notes
+                    odd = unknown_warnings(warns) + fc_notes + src_notes
+                    if src_notes:
+                        msg += " · messages while reading the original, see verify.log"
                     if fc_notes:
                         msg += " · " + fc_notes[0]
                         P(("log", "Note: " + fc_notes[0]))
@@ -2287,6 +2599,9 @@ class App(tk.Tk):
                 k = ev[0]
                 if k == "row":
                     self.tree.set(ev[1], ev[2], ev[3])
+                elif k == "len":
+                    if ev[1] in self.jobs:                    # the row may have been removed meanwhile
+                        self.tree.set(ev[1], "dur", ev[2])
                 elif k == "log":
                     self.say(ev[1])
                 elif k == "prog":
@@ -2324,6 +2639,7 @@ class App(tk.Tk):
                     self.busy = False
                     self.go.config(state="normal")
                     self.stop.config(state="disabled")
+                    self.save_log_btn.config(state="normal")
                     self.cur_lbl.config(text="Idle")
                     self.say(ev[1])
                     messagebox.showinfo("Queue finished", ev[1])

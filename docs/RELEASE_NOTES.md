@@ -11,6 +11,7 @@
 - **Shrink Queue:** queue files or whole folders; x265, SVT-AV1, x264, NVENC, AMD AMF and Intel QSV encoders; audio copied untouched; chapters kept; each result checked, and originals only deleted if you ask and the checks pass.
 - **Lossless Cut / Split:** cut or split with no re-encoding, with a frame-by-frame preview.
 - **Subtitles:** merge many subtitle formats with no re-encoding, or burn them into the picture.
+- **Logs you can work with:** every ffmpeg message is stamped with the time in the video where it happened, missing frames are located by time, and the log window can be enlarged and saved as a text file.
 - Dark mode and drag and drop.
 
 ## Please note

@@ -33,6 +33,8 @@ hundreds of files, showing progress, checking each result, and never touching yo
 **Extra features**
 - **Sample Test tab:** encode a few minutes from one or three spots of a VOD with your current settings and see the projected final size and total time before committing to a long run.
 - **Live size estimate:** while encoding, the window shows the projected size of the current file and of the whole queue, and warns if the output drive looks too full.
+- **Timestamped logs:** every ffmpeg message gets the time in the video where it happened, and frame-count differences are located frame by frame, so you can jump to the spot in a 24-hour VOD (see *Logs and the verify.log*).
+- **Resizable log and Save log:** drag the bar above the log to make it taller; save the whole log as a text file when the queue finishes.
 - **Chunked mode (optional):** encode a long VOD in pieces, several at a time. It is resumable, a bad piece is redone alone, and the audio is never cut (see below).
 - **Lossless Cut / Split:** cut or split with no re-encoding, with a frame-by-frame preview player, keyframe jump and snap, keyboard control.
 - **Subtitles:** merge subtitle tracks with no re-encoding (MP4 or MKV), or burn them in as hard subs with style controls and a preview frame. Accepts many formats (SRT, ASS/SSA, WebVTT, MicroDVD, SAMI, SubViewer and more).
@@ -194,6 +196,9 @@ The AMD AMF and Intel QSV numbers in particular are untested estimates.
 - The top bar is the **current file** (percent, ETA and speed such as `0.6x`).
 - The bottom bar is **overall progress**, weighted by video length.
 - Each row shows its own status. The log at the bottom records results and any warnings.
+- **The log can be resized:** drag the bar just above it up or down. The file list shrinks first, so the settings and buttons stay visible.
+- **Save log...** (next to Start Queue) is greyed out while a queue runs and becomes available when it finishes. It saves the whole log window as a text file, which is handy for sharing a full test result.
+- A file's **length** shows in the list as soon as the file is added.
 - During Deep verify the top bar switches to **DEEP VERIFY** with its own percent and ETA.
 
 ### Chunked mode (optional, off by default)
@@ -205,6 +210,17 @@ For long VODs you can tick **Chunked**. The video is split by time into pieces (
 - **Audio is never cut.** Only the video is split. The original audio, chapters and info tags are taken from the original file in one piece when the pieces are joined, so there are no audio joins to glitch or drift.
 - **A final timing audit** compares the time of every frame in the finished file with the original and fails the file (kept as `_CHECK-ME`) if any differs by more than 2 ms, or the frame count differs.
 - **Costs:** the pieces take disk space until the join finishes (peak is roughly twice the final size), and every piece starts with a fresh keyframe, so the file can be very slightly larger. Only HEVC and H.264 encoders are supported (not AV1). Videos shorter than one and a half pieces are encoded normally.
+
+### Logs and the verify.log
+Whenever **Verify** or **Deep verify** is on, a text report is written next to the output: `name.mp4.verify.log`.
+
+- **Header:** program version, source and output, settings, length, and frame counts of both files.
+- **RESULT / NOTES:** what the checks decided, and any notes (for example a small frame-count difference).
+- **Messages while encoding:** whatever ffmpeg said while reading the original and writing the new file. Decode errors here usually mean the *original* has damage at that spot.
+- **Messages during deep verify:** whatever ffmpeg said while decoding the new file.
+- **Video times:** each message is listed with the position in the video where it appeared (`hh:mm:ss`, as a player shows it). A range such as `13:58:30 - 13:58:55` means ffmpeg only reported progress at the two ends of that range. Tags: `damage?` matches a real-error pattern, `note` is a known harmless note, `other` is unfamiliar. A per-hour count helps spot where a long VOD is affected.
+- **Frame differences:** if the frame counts differ, the program re-reads both files' frame times and lists every source frame with no partner in the new file, with its time. `timestamp collision` means the original itself had two frames at the same instant (nothing visible is lost); `removed` means a real frame is missing and shows how long the picture holds; `before time zero` is hidden pre-roll that no player shows. Open the original and the new file at the listed time to judge it. This extra step re-reads both files, so on a very long VOD it takes a while (it only runs when the counts differ).
+- Lists are capped (3,000 messages, 300 places per list); the log says so when that happens.
 
 ### How a file is processed (and why it is safe)
 1. The new file is written as `name.mp4.part`. A `.part` file means "still being worked on".
@@ -220,8 +236,9 @@ long files.
 |---|---|---|
 | `Done: 23 GB → 9 GB (-60%)` | All good. | New file kept. |
 | `... ignored harmless warnings` | ffmpeg printed notes that are not about picture or sound (for example a chapter-metadata or timestamp note). | New file kept. Notes saved to `name.mp4.verify.log`. If "Delete original" is on, the original **is** deleted for these known-harmless notes. A warning the program doesn't recognise keeps the original (`original KEPT (unfamiliar warning)`). |
-| `... · frame count differs: source N, output M` | A handful of frames (10 or fewer) are missing or extra. | New file kept. The original is kept too, even if "Delete original" is on, so you can look. |
-| `CHECK FILE: ...` | A real problem was detected (for example corruption signs or a length mismatch). | New file kept as `name_CHECK-ME.mp4`. Original untouched. Details in the log and `.verify.log`. |
+| `... · frame count differs: source N, output M` | A handful of frames (10 or fewer) are missing or extra. | New file kept. The original is kept too, even if "Delete original" is on, so you can look. The verify log lists where. |
+| `... · messages while reading the original, see verify.log` | ffmpeg printed decode errors or unfamiliar messages while reading the original. | New file kept. The original is kept even if "Delete original" is on. The verify log has the times. |
+| `CHECK FILE: ...` | A real problem was detected (for example corruption signs, a length mismatch, or more than 10 frames different). | New file kept as `name_CHECK-ME.mp4`. Original untouched. Details and the time of each missing frame are in the `.verify.log`. |
 | `Kept original (output not smaller)` | The new file was not smaller. | New file removed, original kept. |
 | `Failed: ...` | Encoding itself failed. | Partial `.part` file removed. |
 | `Stopped` | You pressed Stop or closed the window. | Partial file removed. If it had already finished encoding and was being verified, the finished encode is kept as `_CHECK-ME`. |
@@ -330,6 +347,7 @@ This is honest bookkeeping of what was and was not verified when this was writte
 - **Confirmed on a real PC by the user:** the window, dark mode, drag and drop, encoder detection, and AMD AMF
   appearing as available on one AMD system.
 - **Chunked mode and Sample Test:** tested with real ffmpeg on short synthetic clips (x264 and x265, including resume, a piece failing once, a piece failing permanently, chapters kept or dropped). Not yet tested on a real multi-hour VOD, with GPU encoders, or with a non-MP4 source. Try it on one real VOD with the original kept before relying on it.
+- **v0.10 logging:** the video timestamps, the frame locator and the verify log were tested with real ffmpeg runs and constructed frame lists (including a damaged file). The drag bar for the log and the Save log button have not been seen in the real window by the author; if the layout looks wrong on your screen, please say so. How well the time ranges narrow down on a real 24-hour VOD is not yet known.
 - **Subtitles tab:** merge and burn-in were run with real ffmpeg on short test clips in the formats listed above. The tab's window layout, picture-based subtitles, and use on very long VODs have not been tested.
 - **Not verified on real hardware:** NVENC and Intel QSV encodes, the *quality* of AMD AMF output, the frame
   preview player on large screens, and the `build_exe.bat` script in every environment.
@@ -396,6 +414,7 @@ Side-by-side screenshots in high motion and busy menus looked identical, audio s
 ## Changelog summary
 Full details are in `docs/CHANGELOG.md`.
 
+- **v0.10:** Every ffmpeg message gets a video time; frame-count differences are located frame by frame; full `.verify.log` report; messages from the encode step are kept (they were discarded before); resizable log with a Save log button; file length shown as soon as a file is added.
 - **v0.9:** Live size estimate with a low-disk warning, Sample Test tab, optional Chunked mode (resumable, parallel, per-piece checks, final timing audit).
 - **v0.8:** Verify now also compares video frame counts between the original and the new file (a few frames off keeps the original; more flags the file). README clarified: faster speeds are not always larger, and real results for the Fast speed.
 - **v0.7:** Subtitles tab (merge with no re-encoding, or burn in; many formats). Delete original no longer blocked by known-harmless warnings.
