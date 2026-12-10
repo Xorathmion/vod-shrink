@@ -222,6 +222,8 @@ Whenever **Verify** or **Deep verify** is on, a text report is written next to t
 - **Frame differences:** if the frame counts differ, the program re-reads both files' frame times and lists every source frame with no partner in the new file, with its time. `timestamp collision` means the original itself had two frames at the same instant (nothing visible is lost); `removed` means a real frame is missing and shows how long the picture holds; `before time zero` is hidden pre-roll that no player shows. Open the original and the new file at the listed time to judge it. This extra step re-reads both files, so on a very long VOD it takes a while (it only runs when the counts differ).
 - Lists are capped (3,000 messages, 300 places per list); the log says so when that happens.
 
+**Check a file you already converted (no re-encode):** `compare_frames.py` runs the same frame locator on any original and its shrunken copy. Put it in the same folder as `vodshrink_gui.py` and run `python compare_frames.py "original.mp4" "shrunk.mp4"`. It reads the frame times of both files once (no decoding), prints a summary and saves `shrunk.mp4.compare.txt` next to the new file with the time of every frame that has no partner. Nothing is changed or deleted. It only compares frame times: it does not decode, so it can't see picture damage (Deep verify does that).
+
 ### How a file is processed (and why it is safe)
 1. The new file is written as `name.mp4.part`. A `.part` file means "still being worked on".
 2. When encoding finishes it is checked (length, and full decode if Deep verify is on).

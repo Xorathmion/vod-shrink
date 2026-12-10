@@ -29,6 +29,8 @@ of the logs it saves. Exact dates were not recorded.
   list gives up the space first and the settings and buttons never get hidden.
 - **Save log...** button next to Start Queue. It stays greyed out while a queue is running and turns on when it
   finishes. It saves the whole log window as a text file.
+- **`compare_frames.py`**: runs the frame locator on any original and its shrunken copy without re-encoding, so files
+  converted with an older version can be checked too. It writes `<new file>.compare.txt`.
 - **File length appears as soon as a file is added** to the queue (read in the background), not only when the queue starts.
 
 ### Changed
